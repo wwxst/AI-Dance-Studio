@@ -11,6 +11,7 @@ from .asset import MAX_BYTES, reference_image
 from .model import FakeProvider, Rejected
 from .package import _copy, _load
 from .template import canonical
+from .render import fixture, inspect, render
 
 
 class SchedulerBusy(RuntimeError):
@@ -70,6 +71,12 @@ class Workflow:
                     remote_id TEXT, state TEXT NOT NULL, next_poll_at REAL NOT NULL DEFAULT 0,
                     reserved_units INTEGER NOT NULL CHECK(reserved_units>=0), error TEXT,
                     UNIQUE(provider, account_scope, remote_id));
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    job_id TEXT NOT NULL REFERENCES jobs(id), kind TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    PRIMARY KEY(job_id,kind));
+                CREATE TABLE IF NOT EXISTS resolutions (
+                    id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                    outcome TEXT NOT NULL, created_at REAL NOT NULL);
             ''')
 
     @contextmanager
@@ -114,7 +121,7 @@ class Workflow:
         with self.db() as db:
             changed = db.execute('''UPDATE jobs SET cancel_requested=1,
                 phase=CASE WHEN phase IN ('queued','preparing') THEN 'cancelled' ELSE phase END, updated_at=?
-                WHERE id=? AND phase IN ('queued','preparing','submitting','submission_unknown','polling','downloading')''',
+                WHERE id=? AND phase IN ('queued','preparing','submitting','submission_unknown','polling','downloading','rendering')''',
                 (time.time(), job_id)).rowcount
         return bool(changed)
 
@@ -127,14 +134,16 @@ class Workflow:
         db.execute("UPDATE jobs SET phase='submission_unknown',error='submission interrupted',updated_at=? WHERE phase='submitting'", (time.time(),))
 
     def tick(self):
-        """Perform one due operation. P1 stops at downloading; no final media claim."""
+        """Perform one due operation. Offline-only operation; mock outputs never qualify as real previews."""
         with scheduler_lock(self.root / 'scheduler.lock'):
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 self._recover(db)
                 poll = db.execute('''SELECT j.id FROM jobs j JOIN attempts a ON a.id=j.active_attempt_id
                     WHERE j.phase='polling' AND a.next_poll_at<=? ORDER BY a.next_poll_at,j.created_at LIMIT 1''', (time.time(),)).fetchone()
-                if poll is None:
+                local = db.execute("SELECT id,phase FROM jobs WHERE phase IN ('downloading','rendering') AND error IS NULL ORDER BY CASE phase WHEN 'downloading' THEN 0 ELSE 1 END,created_at LIMIT 1").fetchone()
+                candidate = None
+                if poll is None and local is None:
                     active = db.execute("SELECT 1 FROM jobs WHERE phase IN ('submission_unknown','polling','result_unavailable') LIMIT 1").fetchone()
                     candidate = None if active else db.execute("SELECT id FROM jobs WHERE phase IN ('queued','preparing') ORDER BY created_at,id LIMIT 1").fetchone()
                     if candidate:
@@ -142,6 +151,9 @@ class Workflow:
             if poll:
                 self._poll(poll['id'])
                 return poll['id']
+            if local:
+                self._local(local['id'], local['phase'])
+                return local['id']
             if candidate:
                 self._prepare_submit(candidate['id'])
                 return candidate['id']
@@ -216,3 +228,89 @@ class Workflow:
                 self._phase(db, job_id, phases[status])
             else:
                 db.execute('UPDATE attempts SET next_poll_at=?,error=? WHERE id=?', (time.time()+self.poll_interval, None if status == 'pending' else 'poll outcome unknown', attempt['id']))
+
+    def reconcile(self, job_id):
+        """Explicit reconciliation against the local fake service only."""
+        with scheduler_lock(self.root / 'scheduler.lock'):
+            job = self.get(job_id)
+            if job['phase'] not in ('submission_unknown', 'result_unavailable'):
+                raise ValueError('job does not require reconciliation')
+            ids = self.provider.lookup(job_id)
+            if len(ids) > 1 or (job['attempt']['remote_id'] and ids != [job['attempt']['remote_id']]):
+                raise ValueError('ambiguous remote evidence')
+            with self.db() as db:
+                attempt = job['attempt']['id']
+                if ids:
+                    db.execute("UPDATE attempts SET remote_id=?,state='accepted',next_poll_at=0,error=NULL WHERE id=?", (ids[0], attempt))
+                    self._phase(db, job_id, 'polling')
+                    outcome = 'matched_mock_request'
+                else:
+                    db.execute("UPDATE attempts SET state='rejected',reserved_units=0 WHERE id=?", (attempt,))
+                    self._phase(db, job_id, 'failed', 'mock service confirms no submission')
+                    outcome = 'confirmed_mock_absence'
+                db.execute('INSERT INTO resolutions(job_id,outcome,created_at) VALUES (?,?,?)', (job_id,outcome,time.time()))
+            return outcome
+
+    def retry_local(self, job_id):
+        with scheduler_lock(self.root / 'scheduler.lock'), self.db() as db:
+            changed = db.execute("UPDATE jobs SET phase=CASE WHEN phase='render_paused' THEN 'rendering' ELSE phase END,error=NULL,cancel_requested=0,updated_at=? WHERE id=? AND (phase='render_paused' OR (phase IN ('downloading','rendering') AND error IS NOT NULL))", (time.time(),job_id)).rowcount
+            if not changed:
+                raise ValueError('not a retryable local phase')
+
+    def _local(self, job_id, phase):
+        job = self.get(job_id)
+        folder = self.root / 'jobs' / job_id
+        raw = folder / 'raw' / 'mock.mp4'
+        output = folder / 'output' / 'mock.mp4'
+        try:
+            if phase == 'downloading':
+                if self.provider.lookup(job_id) != [job['attempt']['remote_id']]:
+                    raise ValueError('remote identity mismatch')
+                reference = folder / 'prepared' / 'reference.png'
+                if digest(reference) != job['prepared_hash']:
+                    raise ValueError('reference changed')
+                raw.parent.mkdir(exist_ok=True)
+                temp = raw.with_name('pending.mp4')
+                fixture(reference, temp)
+                os.replace(temp, raw)
+                artifact, kind, next_phase = raw, 'raw', 'rendering'
+            else:
+                if job['cancel_requested']:
+                    with self.db() as db:
+                        self._phase(db, job_id, 'render_paused')
+                    return
+                with self.db() as db:
+                    record = db.execute("SELECT sha256 FROM artifacts WHERE job_id=? AND kind='raw'", (job_id,)).fetchone()
+                if not record or digest(raw) != record['sha256']:
+                    raise ValueError('raw artifact changed')
+                config, frozen = _load(self.root / job['template_path'])
+                if canonical(frozen).decode() != job['snapshot_json']:
+                    raise ValueError('template changed')
+                music = config['render']['music']
+                music_path = self.root / job['template_path'] / config['assets'][music]['path'] if music else None
+                output.parent.mkdir(exist_ok=True)
+                temp = output.with_name('pending.mp4')
+                render(raw, temp, config['render'], music_path)
+                os.replace(temp, output)
+                artifact, kind, next_phase = output, 'output', 'succeeded'
+            checksum = digest(artifact)
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('INSERT OR REPLACE INTO artifacts VALUES (?,?,?)', (job_id,kind,checksum))
+                cancelled = db.execute('SELECT cancel_requested FROM jobs WHERE id=?', (job_id,)).fetchone()[0]
+                self._phase(db, job_id, 'render_paused' if cancelled else next_phase)
+        except Exception as exc:
+            with self.db() as db:
+                self._phase(db, job_id, phase, type(exc).__name__)
+
+    def result(self, job_id):
+        job = self.get(job_id)
+        if job['phase'] != 'succeeded':
+            raise ValueError('no completed result')
+        path = self.root / 'jobs' / job_id / 'output' / 'mock.mp4'
+        with self.db() as db:
+            record = db.execute("SELECT sha256 FROM artifacts WHERE job_id=? AND kind='output'", (job_id,)).fetchone()
+        if not record or not path.is_file() or digest(path) != record['sha256']:
+            raise ValueError('output missing or changed')
+        inspect(path)
+        return path

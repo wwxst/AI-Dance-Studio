@@ -31,3 +31,7 @@ class FakeProvider:
     def count(self):
         with closing(sqlite3.connect(self.database)) as db:
             return db.execute('SELECT count(*) FROM requests').fetchone()[0]
+
+    def lookup(self, job_id):
+        with closing(sqlite3.connect(self.database)) as db:
+            return [r[0] for r in db.execute('SELECT id FROM requests WHERE job_id=? ORDER BY id', (job_id,))]
