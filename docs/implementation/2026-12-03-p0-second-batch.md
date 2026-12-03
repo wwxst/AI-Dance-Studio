@@ -1,0 +1,7 @@
+# P0 第二批：冻结草稿、资源包与本地媒体预检
+基线 2ec7e5e；本轮重新读取远端代码并以 git hash-object 核对本地四个文件一致。新增 package.py、cli.py、test_p0_package.py，未修改第一批契约及构图代码。
+- freeze_draft 复制固定资源至同文件系统暂存目录，重新核对指纹、真实媒体预检、写入规范JSON和manifest，再rename。相同ID/version和指纹幂等，不同内容拒绝；新版本不影响旧版本。这是应用层不可覆盖草稿，不是文件系统防篡改或断电耐久性保证。
+- export/import 草稿ZIP往返校验：仅声明文件（最多5条），拒绝未声明路径、重复、符号链接、加密及非支持压缩类型、重复JSON键；限制单文件200MiB、包总量400MiB、元数据64KiB；解包使用受控路径和暂存目录，不直接extractall。导出使用同目录临时ZIP校验后硬链接独占发布，不覆盖目标；需要支持硬链接的本地文件系统，FAT等不支持时明确失败。manifest校验是内容一致性，不是作者签名、授权或防恶意文件系统并发修改。Windows junction等只做基础防护，不能当作敌对本地进程沙箱；ZIP中央目录资源消耗、超限、崩溃耐久性仍需后续压力和安全测试。
+- preflight 用Pillow、FFprobe及FFmpeg实际解码对应流，检查大小、流类型、时长、尺寸、空输出、超时、输入协议及容器白名单。首轮本地限制舞蹈30秒、音乐300秒、视频各边4096、封面2400万像素；这些是保守工程限制，不是云端完整参数契约。音频MOV合法，纯音频不能当参考舞蹈。元数据在预检时返回，尚未进入版本manifest；实际PTS时长及供应商约束仍需后续验证。FFmpeg输入限制不等于完整沙箱，未测试恶意编解码器利用。
+- CLI: python -m ai_dance_studio.cli validate SOURCE / freeze SOURCE STORE / export VERSION ZIP / import ZIP STORE / compose PHOTO OUTPUT --mode trio_clone；先安装工程和FFmpeg/FFprobe。所有操作离线，不存在付费生成或正式发布命令。冻结草稿及ZIP输入中即便含approved_model也不视为审批证据；正式发布要依赖P1真实预览任务与人工确认。
+测试：Linux Python 3.13.5 / FFmpeg 7.1.5 / Pytest，python -m pytest -q，29 passed in 5.03s（原16+新增13）。测试使用合成红色视频、正弦音频和色块图，非真实AI人物。覆盖版本冲突、幂等、源修改隔离、ZIP往返、非法路径、重复条目、符号链接、修改媒体、损坏视频、纯音频MOV、重复JSON和CLI。没有三平台CI、Python3.12验证、独立专家评审、真实AI生成或实际费用。P0离线核心已形成，仍需任务接线与正式发布门槛、补充安全及跨平台验收。下一批进入P1基础工作流与FakeProvider，补齐预览任务证据后才能完成P0发布；正式发布不接受Fake结果。main、旧产品、原始备份和研究分支未修改。
