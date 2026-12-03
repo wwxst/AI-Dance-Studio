@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#090d17" />
+  <title>AI Dance Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/">
+        <span class="brand-mark">✦</span>
+        <span>AI <b>DANCE</b> STUDIO</span>
+      </a>
+      <div class="topbar-right"><span class="status-dot"></span><span id="provider-status">正在检查生成服务</span></div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="hero-copy">
+          <div class="eyebrow"><span class="eyebrow-line"></span> YOUR PHOTO. YOUR DANCE.</div>
+          <h1>把照片变成<br><span>会跳舞的视频</span></h1>
+          <p>选择舞蹈效果，上传人物照片，让 AI 帮你生成舞蹈视频。单人视频比例跟随照片，建议上传竖版全身照。</p>
+          <div class="hero-pills"><span>✦ AI 视频生成</span><span>竖版照片优先</span><span>MP4 下载</span></div>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="orb orb-one"></div><div class="orb orb-two"></div>
+          <div class="hero-card card-back"><div class="silhouette silhouette-a">✦</div><span>MOVE WITH AI</span></div>
+          <div class="hero-card card-front"><div class="sound-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="hero-play">▶</div><span>CREATE YOUR MOMENT</span></div>
+        </div>
+      </section>
+
+      <section class="workspace">
+        <div class="section-heading">
+          <div><div class="eyebrow">CREATE</div><h2>选择生成方式</h2></div>
+          <span class="step-label">STEP 01 / 03</span>
+        </div>
+
+        <div class="mode-grid" role="tablist">
+          <button class="mode-card active" data-mode="single_dance" role="tab" aria-selected="true">
+            <span class="mode-icon">◉</span><span class="mode-title">单人跳舞</span><span class="mode-desc">1张照片 → 1个人物跳舞</span><span class="mode-tag">推荐入门</span>
+          </button>
+          <button class="mode-card" data-mode="group_dance" role="tab" aria-selected="false">
+            <span class="mode-icon">◎</span><span class="mode-title">三人群舞</span><span class="mode-desc">3张照片 → 3人同步跳舞</span><span class="mode-tag tag-purple">多人生成</span>
+          </button>
+          <button class="mode-card disabled" data-mode="video_replace" role="tab" aria-selected="false" disabled>
+            <span class="mode-icon">▣</span><span class="mode-title">参考视频换人</span><span class="mode-desc">参考视频 + 人物照片</span><span class="mode-tag tag-muted">接口待验证</span>
+          </button>
+        </div>
+
+        <div class="creator-layout">
+          <section class="panel upload-panel">
+            <div class="panel-title-row"><div><div class="eyebrow">STEP 02</div><h3 id="upload-title">上传人物照片</h3></div><span class="required">必填</span></div>
+            <p class="helper" id="upload-helper">优先上传一张清晰的正面全身照，人物完整、光线充足，效果通常更好。</p>
+            <div id="upload-slots" class="upload-slots">
+              <label class="upload-slot" data-slot="0">
+                <input type="file" accept="image/jpeg,image/png,image/webp" hidden />
+                <span class="upload-plus">＋</span><span class="upload-main">上传人物照片</span><span class="upload-sub">JPG / PNG / WebP · ≤12MB</span>
+                <img class="preview" alt="上传预览" />
+                <button class="remove-file" type="button" aria-label="移除文件">×</button>
+              </label>
+            </div>
+            <div class="upload-tip"><span>ⓘ</span><span>请确保你拥有照片中人物的使用授权。照片仅用于本次视频生成。</span></div>
+
+            <div class="form-divider"></div>
+            <div class="panel-title-row"><div><div class="eyebrow">STEP 03</div><h3>设置舞蹈效果</h3></div></div>
+            <p class="helper mode-note">提示：当前按文字描述生成舞蹈风格，不保证逐帧复刻原版舞蹈动作。需要严格复刻动作时，后续再接入舞蹈参考视频模型。</p>
+            <div class="field-grid">
+              <label class="field"><span>舞蹈风格</span><select id="dance-style"><option value="shake_it_off">Shake It Off Dance</option><option value="hiphop">Hip Hop</option><option value="tiktok_viral">Viral TikTok Dance</option><option value="freestyle">Freestyle</option></select></label>
+              <label class="field"><span>视频时长</span><select id="duration"><option value="6">6 秒</option><option value="8">8 秒</option><option value="10" selected>10 秒</option><option value="12">12 秒</option><option value="15">15 秒</option></select></label>
+              <label class="field"><span>清晰度</span><select id="resolution"><option value="480p">480P</option><option value="720p" selected>720P</option><option value="1080p">1080P</option></select></label>
+              <label class="field"><span>画面比例</span><div class="locked-field"><span id="ratio-value">跟随照片比例</span> <span>▣</span></div></label>
+            </div>
+            <label class="field prompt-field"><span>补充描述 <small>选填</small></span><textarea id="prompt" rows="3" placeholder="例如：三个人动作整齐，镜头固定，完整展示全身舞蹈……"></textarea></label>
+            <div class="cost-row"><div><span class="cost-label">预计生成成本</span><strong id="cost-estimate">¥1.50</strong><span class="cost-note" id="cost-note">按当前中转站价格估算，最终以实际扣费为准</span></div><div class="cost-rate" id="cost-rate">¥0.15 / 秒</div></div>
+            <button id="generate-btn" class="primary-button" type="button"><span>✦</span> 开始生成视频 <span class="button-arrow">→</span></button>
+            <p class="submit-note">点击生成即表示你确认拥有上传素材的合法使用权。</p>
+          </section>
+
+          <aside class="side-column">
+            <section class="panel preview-panel">
+              <div class="panel-title-row"><div><div class="eyebrow">PREVIEW</div><h3>生成预览</h3></div><span class="live-pill"><i></i> LIVE</span></div>
+              <div id="result-area" class="result-area empty-state">
+                <div class="phone-frame"><div class="phone-screen"><div class="preview-spark">✦</div><div class="preview-figure">♫</div><div class="preview-copy">YOUR NEXT<br>VIRAL DANCE</div><div class="preview-bottom">AI DANCE STUDIO</div></div></div>
+                <p>生成完成后，视频会显示在这里</p>
+              </div>
+              <div id="job-progress" class="job-progress hidden">
+                <div class="progress-head"><span id="job-status">正在提交任务</span><span id="job-percent">…</span></div>
+                <div class="progress-track"><i id="progress-bar"></i></div>
+                <p id="job-message">正在连接 Grok 视频生成服务，请稍候。</p>
+                <div class="job-meta"><span id="job-resolution">720P · 10秒</span><span id="job-cost">预计 ¥1.50</span></div>
+              </div>
+              <a id="download-btn" class="download-button hidden" href="#" download>↓ 下载 MP4 视频</a>
+            </section>
+            <section class="panel price-panel">
+              <div class="panel-title-row"><div><div class="eyebrow">PRICING</div><h3>生成价格</h3></div><span class="price-badge">1× 倍率</span></div>
+              <div class="price-list"><div><span>图片生成（未开放）</span><b id="price-image">¥0.10 / 张</b></div><div><span>视频 · 480P</span><b id="price-480">¥0.10 / 秒</b></div><div><span>视频 · 720P</span><b id="price-720">¥0.15 / 秒</b></div><div><span>视频 · 1080P</span><b id="price-1080">¥0.20 / 秒</b></div></div>
+              <p class="price-foot">价格来自 Sub2API 中转站费率截图，仅作成本估算；图片生成暂未接入，实际扣费以中转站账单为准。</p>
+            </section>
+            <section class="panel history-panel"><div class="panel-title-row"><div><div class="eyebrow">RECENT</div><h3>最近生成</h3></div><button id="refresh-history" class="text-button" type="button">刷新 ↻</button></div><div id="history-list" class="history-list"><div class="history-empty">暂无生成记录</div></div></section>
+          </aside>
+        </div>
+      </section>
+    </main>
+    <footer><span>AI DANCE STUDIO</span><span>Powered by Grok Imagine · Routed through Sub2API</span></footer>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
