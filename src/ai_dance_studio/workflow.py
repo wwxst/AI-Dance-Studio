@@ -1,0 +1,218 @@
+"""P1 offline scheduler: durable submission boundary and conservative recovery."""
+import hashlib
+import os
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from .asset import MAX_BYTES, reference_image
+from .model import FakeProvider, Rejected
+from .package import _copy, _load
+from .template import canonical
+
+
+class SchedulerBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def scheduler_lock(path):
+    # A live process holds the OS lock; a crashed process releases it automatically.
+    with path.open('a+b') as file:
+        if os.name == 'nt':
+            import msvcrt
+            file.seek(0, os.SEEK_END)
+            if file.tell() == 0:
+                file.write(b'0')
+                file.flush()
+            file.seek(0)
+            try:
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise SchedulerBusy('scheduler already running') from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SchedulerBusy('scheduler already running') from exc
+        yield  # Closing the file releases the OS lock on either platform.
+
+
+def digest(path):
+    with path.open('rb') as file:
+        return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+class Workflow:
+    def __init__(self, root, provider=None, *, budget_units=1, poll_interval=1):
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.provider = provider if provider is not None else FakeProvider(self.root / 'fake-remote.db')
+        if not isinstance(self.provider, FakeProvider):
+            raise ValueError('P1 permits offline FakeProvider only')
+        if type(budget_units) is not int or budget_units < 1 or not 0 <= poll_interval <= 60:
+            raise ValueError('invalid simulation settings')
+        self.budget_units, self.poll_interval = budget_units, poll_interval
+        with self.db() as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, phase TEXT NOT NULL, quality_status TEXT NOT NULL DEFAULT 'pending',
+                    mock INTEGER NOT NULL CHECK(mock=1), template_path TEXT NOT NULL,
+                    snapshot_json TEXT NOT NULL, snapshot_hash TEXT NOT NULL, input_hash TEXT NOT NULL,
+                    prepared_hash TEXT, active_attempt_id TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    error TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS attempts (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                    provider TEXT NOT NULL, model TEXT NOT NULL, account_scope TEXT NOT NULL,
+                    remote_id TEXT, state TEXT NOT NULL, next_poll_at REAL NOT NULL DEFAULT 0,
+                    reserved_units INTEGER NOT NULL CHECK(reserved_units>=0), error TEXT,
+                    UNIQUE(provider, account_scope, remote_id));
+            ''')
+
+    @contextmanager
+    def db(self):
+        with closing(sqlite3.connect(self.root / 'engine.db', timeout=10)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('PRAGMA synchronous=FULL')
+            with db:
+                yield db
+
+    def enqueue(self, version, photo):
+        version = Path(version).resolve(strict=True)
+        config, frozen = _load(version)
+        expected = self.root / 'templates' / config['template_id'] / f"v{config['version']}"
+        if version != expected:
+            raise ValueError('template must be in the local version store')
+        job_id = uuid4().hex
+        folder = self.root / 'jobs' / job_id
+        (folder / 'input').mkdir(parents=True)
+        input_path = folder / 'input' / 'person'
+        with Path(photo).open('rb') as file:
+            _copy(file, input_path, MAX_BYTES)
+        with self.db() as db:
+            now = time.time()
+            db.execute('''INSERT INTO jobs(id,phase,mock,template_path,snapshot_json,snapshot_hash,input_hash,created_at,updated_at)
+                          VALUES (?,?,?,?,?,?,?,?,?)''', (job_id, 'queued', 1, str(version.relative_to(self.root)),
+                          canonical(frozen).decode(), frozen['sha256'], digest(input_path), now, now))
+        return job_id
+
+    def get(self, job_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            result = dict(row)
+            attempt = db.execute('SELECT * FROM attempts WHERE id=?', (row['active_attempt_id'],)).fetchone()
+            result['attempt'] = dict(attempt) if attempt else None
+            return result
+
+    def cancel(self, job_id):
+        with self.db() as db:
+            changed = db.execute('''UPDATE jobs SET cancel_requested=1,
+                phase=CASE WHEN phase IN ('queued','preparing') THEN 'cancelled' ELSE phase END, updated_at=?
+                WHERE id=? AND phase IN ('queued','preparing','submitting','submission_unknown','polling','downloading')''',
+                (time.time(), job_id)).rowcount
+        return bool(changed)
+
+    def _phase(self, db, job_id, phase, error=None):
+        db.execute('UPDATE jobs SET phase=?,error=?,updated_at=? WHERE id=?', (phase, error, time.time(), job_id))
+
+    def _recover(self, db):
+        # Called only under the exclusive scheduler lock; no live submission can be active.
+        db.execute("UPDATE attempts SET state='submission_unknown' WHERE state='submitting'")
+        db.execute("UPDATE jobs SET phase='submission_unknown',error='submission interrupted',updated_at=? WHERE phase='submitting'", (time.time(),))
+
+    def tick(self):
+        """Perform one due operation. P1 stops at downloading; no final media claim."""
+        with scheduler_lock(self.root / 'scheduler.lock'):
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                self._recover(db)
+                poll = db.execute('''SELECT j.id FROM jobs j JOIN attempts a ON a.id=j.active_attempt_id
+                    WHERE j.phase='polling' AND a.next_poll_at<=? ORDER BY a.next_poll_at,j.created_at LIMIT 1''', (time.time(),)).fetchone()
+                if poll is None:
+                    active = db.execute("SELECT 1 FROM jobs WHERE phase IN ('submission_unknown','polling','result_unavailable') LIMIT 1").fetchone()
+                    candidate = None if active else db.execute("SELECT id FROM jobs WHERE phase IN ('queued','preparing') ORDER BY created_at,id LIMIT 1").fetchone()
+                    if candidate:
+                        self._phase(db, candidate['id'], 'preparing')
+            if poll:
+                self._poll(poll['id'])
+                return poll['id']
+            if candidate:
+                self._prepare_submit(candidate['id'])
+                return candidate['id']
+            return None
+
+    def _prepare_submit(self, job_id):
+        job = self.get(job_id)
+        folder = self.root / 'jobs' / job_id
+        try:
+            config, frozen = _load(self.root / job['template_path'])
+            if frozen['sha256'] != job['snapshot_hash'] or canonical(frozen).decode() != job['snapshot_json']:
+                raise ValueError('template changed')
+            source = folder / 'input' / 'person'
+            if digest(source) != job['input_hash']:
+                raise ValueError('input changed')
+            prepared = folder / 'prepared'
+            prepared.mkdir(exist_ok=True)
+            temp = prepared / 'reference.part'
+            reference_image(source, config['composition']['mode']).save(temp, format='PNG')
+            output = prepared / 'reference.png'
+            os.replace(temp, output)
+            prepared_hash = digest(output)
+        except Exception as exc:
+            with self.db() as db:
+                db.execute("UPDATE jobs SET phase='failed',error=?,updated_at=? WHERE id=? AND phase='preparing'", (type(exc).__name__, time.time(), job_id))
+            return
+        attempt = uuid4().hex
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            reserved = db.execute('SELECT coalesce(sum(reserved_units),0) FROM attempts').fetchone()[0]
+            if reserved + 1 > self.budget_units:
+                return
+            changed = db.execute("UPDATE jobs SET phase='submitting',active_attempt_id=?,prepared_hash=?,updated_at=? WHERE id=? AND phase='preparing' AND cancel_requested=0",
+                                 (attempt, prepared_hash, time.time(), job_id)).rowcount
+            if not changed:
+                return
+            db.execute('INSERT INTO attempts(id,job_id,provider,model,account_scope,state,reserved_units) VALUES (?,?,?,?,?,?,1)',
+                       (attempt, job_id, 'fake', 'offline-motion-fixture', 'local', 'submitting'))
+        # No SQLite transaction spans the external call. Never automatically resubmit.
+        try:
+            remote_id = self.provider.submit(job_id)
+            if not isinstance(remote_id, str) or not remote_id or len(remote_id) > 256:
+                raise ValueError('invalid remote id')
+        except Rejected:
+            with self.db() as db:
+                db.execute("UPDATE attempts SET state='rejected',reserved_units=0 WHERE id=?", (attempt,))
+                self._phase(db, job_id, 'failed', 'confirmed rejection')
+            return
+        except Exception as exc:
+            with self.db() as db:
+                db.execute("UPDATE attempts SET state='submission_unknown',error=? WHERE id=?", (type(exc).__name__, attempt))
+                self._phase(db, job_id, 'submission_unknown', 'submission outcome unknown')
+            return
+        with self.db() as db:
+            db.execute("UPDATE attempts SET remote_id=?,state='accepted',next_poll_at=? WHERE id=?", (remote_id, time.time(), attempt))
+            self._phase(db, job_id, 'polling')
+
+    def _poll(self, job_id):
+        attempt = self.get(job_id)['attempt']
+        try:
+            status = self.provider.poll(attempt['remote_id'])
+        except Exception:
+            status = 'unknown'
+        if not isinstance(status, str):
+            status = 'unknown'
+        phases = {'result_ready': 'downloading', 'failed': 'failed', 'cancelled': 'cancelled', 'unavailable': 'result_unavailable'}
+        with self.db() as db:
+            if status in phases:
+                # Unavailable does not prove remote termination: keep the reservation.
+                reserve = 1 if status == 'unavailable' else 0
+                db.execute('UPDATE attempts SET state=?,reserved_units=? WHERE id=?', (status, reserve, attempt['id']))
+                self._phase(db, job_id, phases[status])
+            else:
+                db.execute('UPDATE attempts SET next_poll_at=?,error=? WHERE id=?', (time.time()+self.poll_interval, None if status == 'pending' else 'poll outcome unknown', attempt['id']))
