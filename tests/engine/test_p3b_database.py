@@ -1,4 +1,6 @@
+import os
 import sqlite3
+import stat
 
 import pytest
 
@@ -147,6 +149,16 @@ def test_new_database_uses_v2_schema_without_backup(tmp_path):
         sql = db.execute("SELECT sql FROM sqlite_master WHERE name='jobs'").fetchone()[0]
         assert "CHECK(mock IN (0,1))" in sql
     assert not (root / ("engine.db" + BACKUP_SUFFIX)).exists()
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode bits are not Windows ACLs")
+def test_database_and_backup_permissions_protect_stored_result_urls(tmp_path):
+    root = tmp_path / "secure"
+    database = root / "engine.db"
+    create_legacy_database(database)
+    Workflow(root)
+    for path in (database, root / ("engine.db" + BACKUP_SUFFIX)):
+        mode = stat.S_IMODE(path.stat().st_mode)
+        assert mode & 0o077 == 0
 
 
 def test_newer_database_schema_is_rejected(tmp_path):

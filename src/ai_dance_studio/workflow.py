@@ -29,6 +29,7 @@ from .provider import (
     PollUnavailable,
     PollUnknown,
     Provider,
+    ProviderCapabilities,
     RemoteTaskRef,
     SubmissionAccepted,
     SubmissionRejected,
@@ -81,6 +82,11 @@ class Workflow:
             raise TypeError('provider must implement the Provider contract')
         if self.provider.is_mock is not True:
             raise ValueError('P3B permits mock providers only; real submissions remain disabled until P3E')
+        if not isinstance(self.provider.capabilities, ProviderCapabilities):
+            raise TypeError('provider capabilities must use ProviderCapabilities')
+        if (self.provider.capabilities.provider != self.provider.name
+                or self.provider.capabilities.model != self.provider.model):
+            raise ValueError('provider identity does not match its declared capabilities')
         if type(budget_units) is not int or budget_units < 1 or not 0 <= poll_interval <= 60:
             raise ValueError('invalid simulation settings')
         self.budget_units, self.poll_interval = budget_units, poll_interval

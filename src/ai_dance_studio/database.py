@@ -1,5 +1,6 @@
 """Versioned SQLite schema and conservative P1 -> P3B migration."""
 from pathlib import Path
+import os
 import sqlite3
 
 SCHEMA_VERSION = 2
@@ -132,6 +133,8 @@ def _backup_database(path):
         target.close()
     finally:
         source.close()
+    if os.name != 'nt':
+        os.chmod(backup, 0o600)
     return backup
 
 
@@ -145,6 +148,8 @@ def initialize_database(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=10)
+    if os.name != 'nt':
+        os.chmod(path, 0o600)
     try:
         db.execute("PRAGMA busy_timeout=10000")
         db.execute("PRAGMA foreign_keys=OFF")

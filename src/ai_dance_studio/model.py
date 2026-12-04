@@ -24,8 +24,8 @@ class Rejected(Exception):
 class FakeProvider:
     """Offline provider implementing the typed contract and the P1 compatibility API.
 
-    The string-based submit/poll calls remain temporarily for Workflow P1. P3B
-    will move Workflow to the typed GenerationRequest/RemoteTaskRef contract.
+    Workflow uses the typed GenerationRequest/RemoteTaskRef contract. The
+    string-based submit/poll overloads remain only as compatibility shims.
     """
 
     name = "fake"
