@@ -117,6 +117,62 @@ os._exit(92)
     assert w.result(job).is_file() and w.provider.count() == 1
 
 
+
+def test_interrupted_enqueue_disk_full_reaps_partial_job(engine, monkeypatch):
+    import ai_dance_studio.workflow as module
+
+    w, version, photo = engine
+
+    def partial_copy(source, destination, limit):
+        destination.write_bytes(b"partial input before disk full")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(module, "_copy", partial_copy)
+    with pytest.raises(OSError, match="No space left"):
+        w.enqueue(version, photo)
+
+    report = w.reconcile_storage(grace_seconds=0)
+    assert len(report["removed_orphan_jobs"]) == 1
+    with sqlite3.connect(w.root / "engine.db") as db:
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+    assert w.provider.count() == 0
+
+
+def test_crash_after_output_rename_before_artifact_commit(engine):
+    w, version, photo = engine
+    job = w.enqueue(version, photo)
+    for _ in range(3):
+        assert w.tick() == job
+
+    script = '''import os,sys
+import ai_dance_studio.workflow as module
+from ai_dance_studio.workflow import Workflow
+original=module.digest
+def crash(path):
+    if path.name == "mock.mp4" and path.parent.name == "output":
+        os._exit(96)
+    return original(path)
+module.digest=crash
+Workflow(sys.argv[1],poll_interval=0).tick()
+os._exit(92)
+'''
+    env = dict(os.environ, PYTHONPATH=os.path.abspath("src"))
+    result = subprocess.run([sys.executable, "-c", script, str(w.root)], env=env, timeout=30)
+    assert result.returncode == 96
+
+    folder = w.root / "jobs" / job
+    assert (folder / "output/mock.mp4").is_file()
+    with sqlite3.connect(w.root / "engine.db") as db:
+        assert db.execute(
+            "SELECT count(*) FROM artifacts WHERE job_id=? AND kind='output'", (job,)
+        ).fetchone()[0] == 0
+
+    w = Workflow(w.root, poll_interval=0)
+    assert w.tick() == job
+    assert w.get(job)["phase"] == "succeeded"
+    assert w.result(job).is_file()
+    assert w.provider.count() == 1
+
 def test_committed_artifacts_survive_process_exit(completed):
     w, job = completed
     script = '''import os,sys
