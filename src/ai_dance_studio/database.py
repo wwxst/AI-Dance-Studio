@@ -120,6 +120,8 @@ _ATTEMPT_COLUMNS = {
 def _backup_database(path):
     backup = path.with_name(path.name + BACKUP_SUFFIX)
     if backup.exists():
+        if os.name != 'nt':
+            os.chmod(backup, 0o600)
         return backup
     source = sqlite3.connect(path, timeout=10)
     target = sqlite3.connect(backup)
