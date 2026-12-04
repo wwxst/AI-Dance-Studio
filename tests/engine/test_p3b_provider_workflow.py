@@ -23,7 +23,7 @@ from ai_dance_studio.provider import (
 from ai_dance_studio.workflow import Workflow
 from ai_dance_studio.package import freeze_draft
 from test_p0_template import config
-from test_p0_package import draft
+from test_p0_package import draft, video
 
 
 class CapturingFakeProvider(FakeProvider):
@@ -84,7 +84,7 @@ class ResultProvider(FakeProvider):
 
 
 @pytest.fixture
-def workflow_fixture(config, draft, tmp_path):
+def workflow_fixture(config, draft, video, tmp_path):
     root = tmp_path / "data"
     version = freeze_draft(config, draft, root / "templates")
     photo = tmp_path / "person.png"
