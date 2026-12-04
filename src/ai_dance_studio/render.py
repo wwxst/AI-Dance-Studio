@@ -21,7 +21,8 @@ def _probe(path):
     if not path.is_file() or not 0 < path.stat().st_size <= MAX_INPUT_BYTES:
         raise ValueError("input file missing or exceeds size limit")
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+         "-show_streams", "-show_format", "-of", "json", str(path)],
         check=True, capture_output=True, timeout=20,
     )
     return json.loads(result.stdout)

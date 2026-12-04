@@ -104,6 +104,18 @@ def test_music_delay_beyond_video_rejected(media, tmp_path):
                {"fit": "contain", "music_source_start_ms": 0, "music_delay_ms": 30000}, music)
 
 
+
+def test_probe_blocks_network_playlist(tmp_path):
+    playlist = tmp_path / "remote.m3u8"
+    playlist.write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+        "#EXTINF:1.0,\nhttp://127.0.0.1:9/nope.ts\n#EXT-X-ENDLIST\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        probe_video(playlist)
+    assert b"Protocol 'http' not on whitelist" in exc.value.stderr
+
 def test_corrupt_video_rejected(tmp_path):
     source = tmp_path / "bad.mp4"
     source.write_bytes(b"not a media file")
