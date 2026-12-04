@@ -17,11 +17,13 @@ def main(argv=None):
             p.add_argument(arg, type=Path)
         if name == 'compose':
             p.add_argument('--mode', choices=['single', 'trio_clone'], default='single')
-    for name, args in [('enqueue', ['version', 'photo']), ('tick', []), ('status', ['job_id']), ('cancel', ['job_id']), ('reconcile', ['job_id']), ('retry-local', ['job_id']), ('result', ['job_id'])]:
+    for name, args in [('enqueue', ['version', 'photo']), ('tick', []), ('status', ['job_id']), ('cancel', ['job_id']), ('reconcile', ['job_id']), ('retry-local', ['job_id']), ('storage-reconcile', []), ('result', ['job_id'])]:
         p = sub.add_parser(name)
         p.add_argument('root', type=Path)
         for arg in args:
             p.add_argument(arg, type=Path if arg in ('version', 'photo') else str)
+        if name == 'storage-reconcile':
+            p.add_argument('--grace-seconds', type=float, default=3600)
     a = parser.parse_args(argv)
     try:
         if a.command in ('validate', 'freeze'):
@@ -51,6 +53,8 @@ def main(argv=None):
             elif a.command == 'retry-local':
                 w.retry_local(a.job_id)
                 result = 'local retry queued'
+            elif a.command == 'storage-reconcile':
+                result = w.reconcile_storage(a.grace_seconds)
             else:
                 result = w.result(a.job_id)
         print(result)

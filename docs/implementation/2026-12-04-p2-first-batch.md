@@ -21,3 +21,10 @@
 - 测试图案源改为testsrc，实际编码尺寸为361x641奇数尺寸，而不是testsrc2自动规整后的360x640。
 - 将仓库当前版本的render.py、download.py、test_p2_media.py逐文件复制到隔离测试目录，Git blob SHA分别与远端完全一致；Python 3.13.5、FFmpeg/FFprobe 7.1.5，执行`python -m pytest -q tests/engine/test_p2_media.py`，21 passed in 8.58s。该数字只覆盖P2新测试，不代表P0/P1全量测试。
 - GitHub Actions workflow文件已在功能分支，但截至本次检查，GitHub没有返回该分支对应的push workflow run；因此六平台CI尚未验证。未创建PR、未合并main。需确认仓库Actions设置或在PR/默认分支流程中触发后再关闭跨平台验收。
+
+
+## P2 第二批实施计划（本批开发中）
+- 新增本地文件/SQLite核对：只清理超过保留期的`.part`、`pending.mp4`、`.render-*`临时物，以及数据库无记录的孤儿任务目录；不自动删除任何已登记输入、原始视频或成品。
+- 对数据库中已登记的raw/output文件做SHA-256核对，报告缺失/篡改，不擅自重新生成或改写任务状态。`Workflow.enqueue`与存储核对共用调度器排他锁，避免清理正在写入的任务目录。
+- 增加进程硬退出实验：enqueue复制完成但DB提交前、raw文件原子改名但artifact行提交前、任务/产物事务提交后。目标是证明孤儿目录可回收、未入库原始文件可由原模拟任务重新生成、已提交结果可恢复，且远端模拟请求不增加。
+- CLI增加`storage-reconcile ROOT --grace-seconds N`。只做本地文件核对，不发起网络或模型请求。

@@ -12,6 +12,7 @@ from .model import FakeProvider, Rejected
 from .package import _copy, _load
 from .template import canonical
 from .render import fixture, inspect, render
+from .storage import reconcile_storage as scan_storage
 
 
 class SchedulerBusy(RuntimeError):
@@ -89,23 +90,29 @@ class Workflow:
                 yield db
 
     def enqueue(self, version, photo):
-        version = Path(version).resolve(strict=True)
-        config, frozen = _load(version)
-        expected = self.root / 'templates' / config['template_id'] / f"v{config['version']}"
-        if version != expected:
-            raise ValueError('template must be in the local version store')
-        job_id = uuid4().hex
-        folder = self.root / 'jobs' / job_id
-        (folder / 'input').mkdir(parents=True)
-        input_path = folder / 'input' / 'person'
-        with Path(photo).open('rb') as file:
-            _copy(file, input_path, MAX_BYTES)
-        with self.db() as db:
-            now = time.time()
-            db.execute('''INSERT INTO jobs(id,phase,mock,template_path,snapshot_json,snapshot_hash,input_hash,created_at,updated_at)
-                          VALUES (?,?,?,?,?,?,?,?,?)''', (job_id, 'queued', 1, str(version.relative_to(self.root)),
-                          canonical(frozen).decode(), frozen['sha256'], digest(input_path), now, now))
-        return job_id
+        with scheduler_lock(self.root / 'scheduler.lock'):
+            version = Path(version).resolve(strict=True)
+            config, frozen = _load(version)
+            expected = self.root / 'templates' / config['template_id'] / f"v{config['version']}"
+            if version != expected:
+                raise ValueError('template must be in the local version store')
+            job_id = uuid4().hex
+            folder = self.root / 'jobs' / job_id
+            (folder / 'input').mkdir(parents=True)
+            input_path = folder / 'input' / 'person'
+            with Path(photo).open('rb') as file:
+                _copy(file, input_path, MAX_BYTES)
+            with self.db() as db:
+                now = time.time()
+                db.execute('''INSERT INTO jobs(id,phase,mock,template_path,snapshot_json,snapshot_hash,input_hash,created_at,updated_at)
+                              VALUES (?,?,?,?,?,?,?,?,?)''', (job_id, 'queued', 1, str(version.relative_to(self.root)),
+                              canonical(frozen).decode(), frozen['sha256'], digest(input_path), now, now))
+            return job_id
+    
+    def reconcile_storage(self, grace_seconds=3600):
+        """Remove stale job temporaries/orphan directories and report artifact integrity."""
+        with scheduler_lock(self.root / 'scheduler.lock'):
+            return scan_storage(self.root, self.root / 'engine.db', grace_seconds)
 
     def get(self, job_id):
         with self.db() as db:
