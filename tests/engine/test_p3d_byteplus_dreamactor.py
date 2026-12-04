@@ -271,7 +271,7 @@ def test_cancel_is_not_claimed_supported():
     assert instance.capabilities.supports_cancel is None
 
 
-@pytest.mark.parametrize("request", [
+@pytest.mark.parametrize("generation_request", [
     make_request(model_id="wrong-model"),
     make_request(api_version="wrong-version"),
     make_request(region="wrong-region"),
@@ -292,10 +292,10 @@ def test_cancel_is_not_claimed_supported():
     make_request(options={"prompt": "do something"}),
     make_request(options={"cut_result_first_second_switch": "true"}),
 ])
-def test_validate_rejects_unapproved_model_inputs_and_options(request):
+def test_validate_rejects_unapproved_model_inputs_and_options(generation_request):
     instance = provider(StubVisualService())
     with pytest.raises(ValueError):
-        instance.validate(request)
+        instance.validate(generation_request)
 
 
 def test_validate_rejects_fake_local_asset_host():
