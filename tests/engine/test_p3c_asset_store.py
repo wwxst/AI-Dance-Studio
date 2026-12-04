@@ -200,7 +200,7 @@ def test_dance_asset_is_cached_by_sha_and_job_images_are_isolated(asset_fixture)
     assert urlsplit(first_request.dance.uri).path == urlsplit(second_request.dance.uri).path
     assert len(workflow.asset_store.list_keys("cache/dance/")) == 1
     assert len(workflow.asset_store.list_keys("jobs/")) == 1
-    assert first not in first_image_path and second in second_image_path
+    assert first in first_image_path and second in second_image_path
 
 
 def test_terminal_job_image_cleanup_retries_after_store_error(asset_fixture):
