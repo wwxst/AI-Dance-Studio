@@ -410,7 +410,6 @@ def test_expired_result_url_can_be_refreshed_without_resubmission(asset_fixture)
     assert workflow.get(job)["error"] == "DownloadError"
     assert provider.submit_calls == 1
     workflow.refresh_result_url(job)
-    workflow.retry_local(job)
     workflow.tick()
 
     assert workflow.get(job)["phase"] == "rendering"
