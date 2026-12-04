@@ -98,6 +98,8 @@ class Workflow:
         if type(paid_mode) is not bool:
             raise TypeError('paid_mode must be an explicit boolean')
         self.paid_mode = paid_mode
+        if type(asset_url_ttl_seconds) is not int or not 60 <= asset_url_ttl_seconds <= 7 * 86400:
+            raise ValueError('asset URL TTL must be between 60 seconds and 7 days')
         self.asset_store = asset_store if asset_store is not None else FakeTOS(self.root / 'fake-tos')
         if not isinstance(self.asset_store, AssetStore):
             raise TypeError('asset_store must implement the AssetStore contract')
@@ -130,8 +132,6 @@ class Workflow:
                 preflight()
         self.paid_budget_microusd = paid_budget_microusd
 
-        if type(asset_url_ttl_seconds) is not int or not 60 <= asset_url_ttl_seconds <= 7 * 86400:
-            raise ValueError('asset URL TTL must be between 60 seconds and 7 days')
         if isinstance(result_url_hosts, str):
             raise TypeError('result_url_hosts must be an iterable of exact host names')
         hosts = []
@@ -166,7 +166,9 @@ class Workflow:
         rows = db.execute(
             """SELECT p.approved_cost_microusd,a.actual_cost_microusd,a.cost_status
                FROM paid_approvals p
-               LEFT JOIN attempts a ON a.job_id=p.job_id"""
+               LEFT JOIN attempts a ON a.id=(
+                   SELECT id FROM attempts WHERE job_id=p.job_id ORDER BY rowid DESC LIMIT 1
+               )"""
         ).fetchall()
         used = 0
         for row in rows:
@@ -344,7 +346,7 @@ class Workflow:
         db.execute("UPDATE jobs SET phase='submission_unknown',error='submission interrupted',updated_at=? WHERE phase='submitting'", (time.time(),))
 
     def tick(self):
-        """Perform one due operation using mock-only provider and object-store adapters."""
+        """Perform one due operation using the explicitly configured provider and asset store."""
         with scheduler_lock(self.root / 'scheduler.lock'):
             self._mark_terminal_assets_for_cleanup()
             self._cleanup_pending_assets()
@@ -596,6 +598,7 @@ class Workflow:
         attempt = uuid4().hex
         changed = 0
         cancelled_before_submit = False
+        blocked_before_submit = False
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             reserved = db.execute('SELECT coalesce(sum(reserved_units),0) FROM attempts').fetchone()[0]
@@ -608,6 +611,7 @@ class Workflow:
                 paid_used = self._paid_budget_used_db(db)
                 if approval is None or paid_used > self.paid_budget_microusd:
                     self._phase(db, job_id, 'failed', 'PaidBudgetExceededOrApprovalMissing')
+                    blocked_before_submit = True
                     db.execute(
                         """DELETE FROM paid_approvals WHERE job_id=?
                            AND NOT EXISTS (SELECT 1 FROM attempts WHERE attempts.job_id=paid_approvals.job_id)""",
@@ -638,7 +642,7 @@ class Workflow:
                     cancelled_before_submit = True
 
         if not changed:
-            if cancelled_before_submit:
+            if cancelled_before_submit or blocked_before_submit:
                 self._mark_job_assets_for_cleanup(job_id)
             return
 
@@ -902,7 +906,8 @@ class Workflow:
         job = self.get(job_id)
         if job['phase'] != 'succeeded':
             raise ValueError('no completed result')
-        path = self.root / 'jobs' / job_id / 'output' / 'mock.mp4'
+        artifact_name = 'mock.mp4' if job['mock'] else 'provider.mp4'
+        path = self.root / 'jobs' / job_id / 'output' / artifact_name
         with self.db() as db:
             record = db.execute("SELECT sha256 FROM artifacts WHERE job_id=? AND kind='output'", (job_id,)).fetchone()
         if not record or not path.is_file() or digest(path) != record['sha256']:
