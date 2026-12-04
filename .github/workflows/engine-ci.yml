@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feat/clean-slate-engine
+      - design/p3-provider-adapter
   pull_request:
     branches:
       - main
