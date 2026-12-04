@@ -141,7 +141,7 @@ def test_p3b_migration_is_idempotent_and_keeps_original_backup(tmp_path):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_new_database_uses_v3_schema_without_backup(tmp_path):
+def test_new_database_uses_v4_schema_without_backup(tmp_path):
     root = tmp_path / "fresh"
     Workflow(root)
     with sqlite3.connect(root / "engine.db") as db:
@@ -149,6 +149,7 @@ def test_new_database_uses_v3_schema_without_backup(tmp_path):
         sql = db.execute("SELECT sql FROM sqlite_master WHERE name='jobs'").fetchone()[0]
         assert "CHECK(mock IN (0,1))" in sql
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='asset_objects'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='paid_approvals'").fetchone()[0] == 1
     assert not (root / ("engine.db" + BACKUP_SUFFIX)).exists()
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file mode bits are not Windows ACLs")
@@ -163,7 +164,7 @@ def test_database_and_backup_permissions_protect_stored_result_urls(tmp_path):
 
 
 
-def test_p3c_additive_v2_to_v3_migration_preserves_jobs(tmp_path):
+def test_additive_v2_to_v4_migration_preserves_jobs(tmp_path):
     root = tmp_path / "v2"
     workflow = Workflow(root)
     job = "preserved-job"
@@ -174,17 +175,49 @@ def test_p3c_additive_v2_to_v3_migration_preserves_jobs(tmp_path):
             ) VALUES (?, 'queued', 1, 'templates/x/v1', '{}', 's', 'i', 1, 1)""",
             (job,),
         )
+        db.execute("DROP TABLE paid_approvals")
         db.execute("DROP TABLE asset_objects")
         db.execute("PRAGMA user_version=2")
 
     reopened = Workflow(root)
     assert reopened.get(job)["phase"] == "queued"
     with sqlite3.connect(root / "engine.db") as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert db.execute(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='asset_objects'"
         ).fetchone()[0] == 1
+        assert db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='paid_approvals'"
+        ).fetchone()[0] == 1
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+def test_p3e_additive_v3_to_v4_migration_preserves_asset_rows(tmp_path):
+    root = tmp_path / "v3"
+    Workflow(root)
+    database = root / "engine.db"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            """INSERT INTO jobs(
+                id,phase,mock,template_path,snapshot_json,snapshot_hash,input_hash,created_at,updated_at
+            ) VALUES ('existing-job','queued',1,'templates/x/v1','{}','s','i',1,1)"""
+        )
+        db.execute(
+            """INSERT INTO asset_objects(
+                object_key,sha256,size_bytes,mime_type,purpose,job_id,created_at,delete_pending
+            ) VALUES ('cache/dance/hash',?,10,'video/mp4','dance_cache',NULL,1,0)""",
+            ("a" * 64,),
+        )
+        db.execute("DROP TABLE paid_approvals")
+        db.execute("PRAGMA user_version=3")
+
+    reopened = Workflow(root)
+    assert reopened.get("existing-job")["phase"] == "queued"
+    with sqlite3.connect(database) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("SELECT sha256 FROM asset_objects WHERE object_key='cache/dance/hash'").fetchone()[0] == "a" * 64
+        assert db.execute("SELECT count(*) FROM paid_approvals").fetchone()[0] == 0
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
 
 def test_newer_database_schema_is_rejected(tmp_path):
     root = tmp_path / "future"
