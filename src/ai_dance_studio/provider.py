@@ -17,10 +17,18 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _text(value: str, name: str, limit: int = 1024) -> None:
-    if not isinstance(value, str) or not value or len(value) > limit:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError(f"invalid {name}")
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError(f"invalid {name}")
+
+
+def _freeze_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_json(item) for item in value)
+    return value
 
 
 def _frozen_mapping(value: Mapping[str, Any], name: str) -> Mapping[str, Any]:
@@ -35,7 +43,7 @@ def _frozen_mapping(value: Mapping[str, Any], name: str) -> Mapping[str, Any]:
         raise ValueError(f"{name} must contain JSON-compatible values") from None
     if len(encoded.encode("utf-8")) > 16 * 1024:
         raise ValueError(f"{name} is too large")
-    return MappingProxyType(copied)
+    return _freeze_json(json.loads(encoded))
 
 
 @dataclass(frozen=True)
@@ -198,7 +206,8 @@ class PollReady:
     def __post_init__(self) -> None:
         _text(self.result_uri, "result URI", 4096)
         if self.expires_at is not None:
-            if not isinstance(self.expires_at, datetime) or self.expires_at.tzinfo is None:
+            if (not isinstance(self.expires_at, datetime) or self.expires_at.tzinfo is None
+                    or self.expires_at.utcoffset() is None):
                 raise ValueError("expires_at must be a timezone-aware datetime")
         object.__setattr__(self, "metadata", _frozen_mapping(self.metadata, "result metadata"))
 

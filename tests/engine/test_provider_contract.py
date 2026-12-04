@@ -99,7 +99,7 @@ def test_fake_provider_validates_model_and_media_types(tmp_path):
 
 def test_asset_reference_rejects_invalid_digest_and_size():
     with pytest.raises(ValueError, match="sha256"):
-        asset("https://assets.invalid/person.png", "image/png",). __class__(
+        AssetReference(
             uri="https://assets.invalid/person.png",
             sha256="bad",
             mime_type="image/png",
@@ -109,13 +109,17 @@ def test_asset_reference_rejects_invalid_digest_and_size():
         AssetReference("https://assets.invalid/person.png", "a" * 64, "image/png", 0)
 
 
-def test_request_copies_options_and_rejects_non_json_values():
-    options = {"cut_result_first_second_switch": True}
+def test_request_copies_and_deep_freezes_options():
+    options = {"cut_result_first_second_switch": True, "nested": {"items": [1, 2]}}
     frozen = request(options=options)
     options["cut_result_first_second_switch"] = False
+    options["nested"]["items"].append(3)
     assert frozen.options["cut_result_first_second_switch"] is True
+    assert frozen.options["nested"]["items"] == (1, 2)
     with pytest.raises(TypeError):
         frozen.options["new"] = True
+    with pytest.raises(TypeError):
+        frozen.options["nested"]["new"] = True
     with pytest.raises(ValueError, match="JSON-compatible"):
         request(options={"bad": object()})
 
