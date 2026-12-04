@@ -10,6 +10,7 @@ dependencies = ["Pillow>=10.4,<13", "jsonschema>=4.23,<5"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
+byteplus = ["byteplus-sdk==1.0.63"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
