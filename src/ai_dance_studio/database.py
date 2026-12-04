@@ -3,7 +3,7 @@ from pathlib import Path
 import os
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BACKUP_SUFFIX = ".pre-p3b.bak"
 
 
@@ -99,6 +99,35 @@ def _create_child_tables(db):
     )
 
 
+def _create_asset_objects(db):
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS asset_objects (
+            object_key TEXT PRIMARY KEY,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
+            mime_type TEXT NOT NULL,
+            purpose TEXT NOT NULL CHECK(purpose IN ('dance_cache','job_input')),
+            job_id TEXT REFERENCES jobs(id),
+            created_at REAL NOT NULL,
+            delete_pending INTEGER NOT NULL DEFAULT 0 CHECK(delete_pending IN (0,1)),
+            CHECK (
+                (purpose='dance_cache' AND job_id IS NULL AND delete_pending=0)
+                OR (purpose='job_input' AND job_id IS NOT NULL)
+            )
+        )
+        """
+    )
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_dance_cache_sha "
+        "ON asset_objects(sha256) WHERE purpose='dance_cache'"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_asset_job_cleanup "
+        "ON asset_objects(job_id,delete_pending)"
+    )
+
+
 _ATTEMPT_COLUMNS = {
     "provider_status": "TEXT",
     "provider_request_id": "TEXT",
@@ -141,16 +170,15 @@ def _backup_database(path):
 
 
 def initialize_database(path):
-    """Create schema v2 or atomically migrate the legacy mock-only schema.
+    """Create schema v3 or migrate legacy P1 / v2 databases atomically.
 
-    The old database is copied with SQLite's online backup API before any
-    destructive table rebuild. Child rows and foreign-key declarations remain
-    intact; migration failure rolls the schema transaction back.
+    The destructive P1 jobs-table rebuild is backed up first. The P3C v2 -> v3
+    migration is additive and creates only the asset-object lifecycle table.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=10)
-    if os.name != 'nt':
+    if os.name != "nt":
         os.chmod(path, 0o600)
     try:
         db.execute("PRAGMA busy_timeout=10000")
@@ -167,9 +195,24 @@ def initialize_database(path):
             db.execute("BEGIN IMMEDIATE")
             _create_jobs(db)
             _create_child_tables(db)
+            _create_asset_objects(db)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.commit()
         elif version == SCHEMA_VERSION:
+            required = {
+                "jobs": {"id", "mock", "phase"},
+                "attempts": {"id", "job_id", "provider_status", "result_uri", "cost_status"},
+                "artifacts": {"job_id", "kind", "sha256"},
+                "resolutions": {"id", "job_id", "outcome", "created_at"},
+                "asset_objects": {
+                    "object_key", "sha256", "size_bytes", "mime_type", "purpose",
+                    "job_id", "created_at", "delete_pending",
+                },
+            }
+            for table, columns in required.items():
+                if table not in tables or not columns.issubset(_columns(db, table)):
+                    raise RuntimeError(f"database schema v3 is incomplete: {table}")
+        elif version == 2:
             required = {
                 "jobs": {"id", "mock", "phase"},
                 "attempts": {"id", "job_id", "provider_status", "result_uri", "cost_status"},
@@ -179,7 +222,11 @@ def initialize_database(path):
             for table, columns in required.items():
                 if table not in tables or not columns.issubset(_columns(db, table)):
                     raise RuntimeError(f"database schema v2 is incomplete: {table}")
-        else:
+            db.execute("BEGIN IMMEDIATE")
+            _create_asset_objects(db)
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            db.commit()
+        elif version == 0:
             if "jobs" not in tables:
                 raise RuntimeError("legacy database is missing jobs table")
             job_columns = _columns(db, "jobs")
@@ -239,13 +286,16 @@ def initialize_database(path):
                 )
                 """
             )
+            _create_asset_objects(db)
             violations = db.execute("PRAGMA foreign_key_check").fetchall()
             if violations:
                 raise sqlite3.IntegrityError(
-                    f"foreign key violations after P3B migration: {violations[:5]}"
+                    f"foreign key violations after P3B/P3C migration: {violations[:5]}"
                 )
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.commit()
+        else:
+            raise RuntimeError(f"unsupported database schema version {version}")
 
         db.execute("PRAGMA foreign_keys=ON")
         violations = db.execute("PRAGMA foreign_key_check").fetchall()
