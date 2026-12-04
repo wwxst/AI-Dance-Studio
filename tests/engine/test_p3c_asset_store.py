@@ -234,7 +234,7 @@ def test_terminal_job_image_cleanup_retries_after_store_error(asset_fixture):
         ).fetchone()[0] == 1
 
     report = workflow.reconcile_assets()
-    assert report == {"removed_orphan_objects": [], "cleanup_errors": []}
+    assert report == {"removed_orphan_objects": [], "removed_orphan_cache_objects": [], "cleanup_errors": []}
     assert store.list_keys("jobs/") == ()
     with sqlite3.connect(root / "engine.db") as db:
         assert db.execute(
