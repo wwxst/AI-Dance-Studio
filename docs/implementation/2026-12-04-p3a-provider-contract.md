@@ -1,6 +1,6 @@
 # P3A 实施记录：Provider 契约与 FakeProvider
 日期：2026-12-04
-状态：已实现，待 CI 与代码复核。
+状态：已实现；六平台 CI 全绿；Draft PR #1 待评审，未合并。
 
 ## 范围
 仅完成 P3A：新增 provider-neutral 类型、Provider Protocol、FakeProvider 的契约实现与契约测试。没有接入真实 Provider、TOS、SQLite 迁移或修改真实工作流状态机。
@@ -15,7 +15,7 @@
 
 ## 测试
 新增 tests/engine/test_provider_contract.py，覆盖协议结构、typed 提交与查询、状态区分、取消未支持、外部账户拒绝、旧接口兼容、参数校验、options 不可变和签名 URL 脱敏。
-本记录在 CI 运行前撰写；通过数量与平台结果以 Actions 为准。
+验证结果：GitHub Actions Run #47286643187，Ubuntu/Windows/macOS × Python 3.12/3.13 六个矩阵任务全部成功；每个平台均为 91 passed。新增 P3A 测试在隔离本地环境另行运行，10 passed。Draft PR #1（https://github.com/wwxst/AI-Dance-Studio/pull/1）用于后续审阅，尚未合并。
 
 ## 未做
 - 未修改 Workflow / SQLite schema。
