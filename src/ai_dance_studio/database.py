@@ -3,7 +3,7 @@ from pathlib import Path
 import os
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BACKUP_SUFFIX = ".pre-p3b.bak"
 
 
@@ -128,6 +128,21 @@ def _create_asset_objects(db):
     )
 
 
+def _create_paid_approvals(db):
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paid_approvals (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+            estimated_cost_microusd INTEGER NOT NULL CHECK(estimated_cost_microusd>=0),
+            approved_cost_microusd INTEGER NOT NULL CHECK(approved_cost_microusd>=0),
+            currency TEXT NOT NULL CHECK(currency='USD'),
+            approved_at REAL NOT NULL,
+            CHECK(approved_cost_microusd>=estimated_cost_microusd)
+        )
+        """
+    )
+
+
 _ATTEMPT_COLUMNS = {
     "provider_status": "TEXT",
     "provider_request_id": "TEXT",
@@ -196,9 +211,28 @@ def initialize_database(path):
             _create_jobs(db)
             _create_child_tables(db)
             _create_asset_objects(db)
+            _create_paid_approvals(db)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.commit()
         elif version == SCHEMA_VERSION:
+            required = {
+                "jobs": {"id", "mock", "phase"},
+                "attempts": {"id", "job_id", "provider_status", "result_uri", "cost_status"},
+                "artifacts": {"job_id", "kind", "sha256"},
+                "resolutions": {"id", "job_id", "outcome", "created_at"},
+                "asset_objects": {
+                    "object_key", "sha256", "size_bytes", "mime_type", "purpose",
+                    "job_id", "created_at", "delete_pending",
+                },
+                "paid_approvals": {
+                    "job_id", "estimated_cost_microusd", "approved_cost_microusd",
+                    "currency", "approved_at",
+                },
+            }
+            for table, columns in required.items():
+                if table not in tables or not columns.issubset(_columns(db, table)):
+                    raise RuntimeError(f"database schema v4 is incomplete: {table}")
+        elif version == 3:
             required = {
                 "jobs": {"id", "mock", "phase"},
                 "attempts": {"id", "job_id", "provider_status", "result_uri", "cost_status"},
@@ -212,6 +246,10 @@ def initialize_database(path):
             for table, columns in required.items():
                 if table not in tables or not columns.issubset(_columns(db, table)):
                     raise RuntimeError(f"database schema v3 is incomplete: {table}")
+            db.execute("BEGIN IMMEDIATE")
+            _create_paid_approvals(db)
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            db.commit()
         elif version == 2:
             required = {
                 "jobs": {"id", "mock", "phase"},
@@ -224,6 +262,7 @@ def initialize_database(path):
                     raise RuntimeError(f"database schema v2 is incomplete: {table}")
             db.execute("BEGIN IMMEDIATE")
             _create_asset_objects(db)
+            _create_paid_approvals(db)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.commit()
         elif version == 0:
@@ -287,6 +326,7 @@ def initialize_database(path):
                 """
             )
             _create_asset_objects(db)
+            _create_paid_approvals(db)
             violations = db.execute("PRAGMA foreign_key_check").fetchall()
             if violations:
                 raise sqlite3.IntegrityError(
