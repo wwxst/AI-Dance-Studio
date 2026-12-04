@@ -70,12 +70,16 @@ def test_music_source_offset_delay_and_silence_tail(media, tmp_path):
         samples = array("h")
         samples.frombytes(wav.readframes(wav.getnframes()))
         rate = wav.getframerate()
+        channels = wav.getnchannels()
+        frame_count = wav.getnframes()
     onset = next((i for i, sample in enumerate(samples) if abs(sample) > 1500), None)
     assert onset is not None
-    assert abs(onset / rate - 0.3) < 0.04
+    assert channels == 2
+    assert abs(onset / (rate * channels) - 0.3) < 0.04
     assert frames / 30 > 1.5
     # The source music ends well before this clip; the tail must be real silence.
-    tail = samples[int((frames / 30 - 0.2) * rate):]
+    tail_start = int((frame_count / rate - 0.2) * rate) * channels
+    tail = samples[tail_start:]
     assert tail and max(abs(sample) for sample in tail) < 100
 
 

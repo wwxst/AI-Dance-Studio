@@ -126,8 +126,10 @@ def inspect(path):
     if abs(duration - expected_duration) > Fraction(1, 1000):
         raise ValueError("output duration does not match frame count")
     if audio:
-        if audio[0].get("codec_name") != "aac" or int(audio[0].get("sample_rate", 0)) != 48000:
-            raise ValueError("unexpected output audio codec or sample rate")
+        if (audio[0].get("codec_name") != "aac"
+                or int(audio[0].get("sample_rate", 0)) != 48000
+                or int(audio[0].get("channels", 0)) != 2):
+            raise ValueError("unexpected output audio codec, sample rate, or channel layout")
         try:
             audio_duration = Fraction(audio[0]["duration"])
         except (TypeError, ValueError, KeyError, ZeroDivisionError):
@@ -219,16 +221,21 @@ def render(raw, destination, config, music=None):
                 raise ValueError("music delay exceeds video")
             remaining = duration - Fraction(delay, 1000)
             audio_filter = (
-                f"[1:a:0]atrim=start={source_start / 1000:.3f},"
-                f"asetpts=PTS-STARTPTS,atrim=duration={_decimal(remaining)},"
-                f"asetpts=PTS-STARTPTS,adelay={delay}:all=1,apad[a]"
+                f"[1:a:0]atrim=start={source_start / 1000:.3f}:duration={_decimal(remaining)},"
+                f"asetpts=PTS-STARTPTS,adelay={delay}:all=1,"
+                "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[music];"
+                f"[2:a:0]atrim=duration={_decimal(duration)},asetpts=PTS-STARTPTS,"
+                "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[silence];"
+                f"[silence][music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                f"atrim=duration={_decimal(duration)},asetpts=PTS-STARTPTS[a]"
             )
             run([
                 "-protocol_whitelist", "file,pipe", "-i", str(normalized),
                 "-protocol_whitelist", "file,pipe", "-i", str(music),
+                "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={_decimal(duration)}",
                 "-filter_complex", audio_filter,
                 "-map", "0:v:0", "-map", "[a]", "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-shortest",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 "-movflags", "+faststart", str(final),
             ])
         if inspect(final) != (frames, music is not None):
