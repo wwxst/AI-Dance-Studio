@@ -24,8 +24,14 @@ def reconcile_storage(root, database, grace_seconds=3600):
     Artifact problems are reported, not silently repaired or regenerated. The caller
     must hold the workflow's exclusive scheduler lock for the whole operation.
     """
-    if (isinstance(grace_seconds, bool) or not isinstance(grace_seconds, (int, float))
-            or not math.isfinite(grace_seconds) or not 0 <= grace_seconds <= 7 * 86400):
+    try:
+        valid_grace = (not isinstance(grace_seconds, bool)
+                       and isinstance(grace_seconds, (int, float))
+                       and math.isfinite(float(grace_seconds))
+                       and 0 <= grace_seconds <= 7 * 86400)
+    except (OverflowError, ValueError):
+        valid_grace = False
+    if not valid_grace:
         raise ValueError("grace_seconds must be between 0 and 7 days")
     root = Path(root).resolve()
     jobs_root = root / "jobs"

@@ -7,6 +7,8 @@ import time
 import pytest
 
 from ai_dance_studio.workflow import Workflow, SchedulerBusy, scheduler_lock
+from test_p0_template import config
+from test_p0_package import draft, video
 from test_p1_workflow import engine
 
 
