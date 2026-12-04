@@ -40,7 +40,9 @@ def reconcile_storage(root, database, grace_seconds=3600):
         job_ids = {row[0] for row in db.execute("SELECT id FROM jobs")}
         artifacts = list(db.execute("SELECT job_id,kind,sha256 FROM artifacts"))
 
-    cutoff = time.time() - grace_seconds
+    # Zero grace explicitly means immediate cleanup; using a wall-clock cutoff
+    # can miss freshly created paths on filesystems with coarse/future mtimes.
+    cutoff = float('inf') if grace_seconds == 0 else time.time() - grace_seconds
     report = {
         "removed_orphan_jobs": [],
         "removed_temp_dirs": [],
