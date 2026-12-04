@@ -141,13 +141,14 @@ def test_p3b_migration_is_idempotent_and_keeps_original_backup(tmp_path):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_new_database_uses_v2_schema_without_backup(tmp_path):
+def test_new_database_uses_v3_schema_without_backup(tmp_path):
     root = tmp_path / "fresh"
     Workflow(root)
     with sqlite3.connect(root / "engine.db") as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         sql = db.execute("SELECT sql FROM sqlite_master WHERE name='jobs'").fetchone()[0]
         assert "CHECK(mock IN (0,1))" in sql
+        assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='asset_objects'").fetchone()[0] == 1
     assert not (root / ("engine.db" + BACKUP_SUFFIX)).exists()
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file mode bits are not Windows ACLs")
@@ -160,6 +161,30 @@ def test_database_and_backup_permissions_protect_stored_result_urls(tmp_path):
         mode = stat.S_IMODE(path.stat().st_mode)
         assert mode & 0o077 == 0
 
+
+
+def test_p3c_additive_v2_to_v3_migration_preserves_jobs(tmp_path):
+    root = tmp_path / "v2"
+    workflow = Workflow(root)
+    job = "preserved-job"
+    with sqlite3.connect(root / "engine.db") as db:
+        db.execute(
+            """INSERT INTO jobs(
+                id,phase,mock,template_path,snapshot_json,snapshot_hash,input_hash,created_at,updated_at
+            ) VALUES (?, 'queued', 1, 'templates/x/v1', '{}', 's', 'i', 1, 1)""",
+            (job,),
+        )
+        db.execute("DROP TABLE asset_objects")
+        db.execute("PRAGMA user_version=2")
+
+    reopened = Workflow(root)
+    assert reopened.get(job)["phase"] == "queued"
+    with sqlite3.connect(root / "engine.db") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='asset_objects'"
+        ).fetchone()[0] == 1
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 def test_newer_database_schema_is_rejected(tmp_path):
     root = tmp_path / "future"

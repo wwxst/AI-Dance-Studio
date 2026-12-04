@@ -112,11 +112,11 @@ def test_workflow_builds_and_submits_provider_neutral_request(workflow_fixture):
     assert request.model_id == "offline-motion-fixture"
     assert request.api_version == "local-v1"
     assert request.region == "local"
-    assert request.image.uri.startswith("file://")
+    assert request.image.uri.startswith("https://fake-tos.local/")
     assert request.image.mime_type == "image/png"
     assert (request.image.width, request.image.height) == (720, 1280)
     assert request.image.sha256
-    assert request.dance.uri.startswith("file://")
+    assert request.dance.uri.startswith("https://fake-tos.local/")
     assert request.dance.mime_type == "video/mp4"
     assert (request.dance.width, request.dance.height) == (160, 240)
     assert request.dance.duration_ms == 1000
