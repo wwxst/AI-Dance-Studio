@@ -221,15 +221,14 @@ def render(raw, destination, config, music=None):
             audio_filter = (
                 f"[1:a:0]atrim=start={source_start / 1000:.3f},"
                 f"asetpts=PTS-STARTPTS,atrim=duration={_decimal(remaining)},"
-                f"asetpts=PTS-STARTPTS,adelay={delay}:all=1,"
-                f"apad=whole_dur={_decimal(duration)}[a]"
+                f"asetpts=PTS-STARTPTS,adelay={delay}:all=1,apad[a]"
             )
             run([
                 "-protocol_whitelist", "file,pipe", "-i", str(normalized),
                 "-protocol_whitelist", "file,pipe", "-i", str(music),
                 "-filter_complex", audio_filter,
                 "-map", "0:v:0", "-map", "[a]", "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-shortest",
                 "-movflags", "+faststart", str(final),
             ])
         if inspect(final) != (frames, music is not None):

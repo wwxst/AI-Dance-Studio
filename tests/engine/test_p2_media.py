@@ -74,6 +74,9 @@ def test_music_source_offset_delay_and_silence_tail(media, tmp_path):
     assert onset is not None
     assert abs(onset / rate - 0.3) < 0.04
     assert frames / 30 > 1.5
+    # The source music ends well before this clip; the tail must be real silence.
+    tail = samples[int((frames / 30 - 0.2) * rate):]
+    assert tail and max(abs(sample) for sample in tail) < 100
 
 
 def test_original_audio_is_not_implicitly_kept(media, tmp_path):

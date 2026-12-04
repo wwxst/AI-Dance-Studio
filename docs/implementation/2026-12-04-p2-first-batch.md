@@ -28,3 +28,9 @@
 - 对数据库中已登记的raw/output文件做SHA-256核对，报告缺失/篡改，不擅自重新生成或改写任务状态。`Workflow.enqueue`与存储核对共用调度器排他锁，避免清理正在写入的任务目录。
 - 增加进程硬退出实验：enqueue复制完成但DB提交前、raw文件原子改名但artifact行提交前、任务/产物事务提交后。目标是证明孤儿目录可回收、未入库原始文件可由原模拟任务重新生成、已提交结果可恢复，且远端模拟请求不增加。
 - CLI增加`storage-reconcile ROOT --grace-seconds N`。只做本地文件核对，不发起网络或模型请求。
+
+
+## macOS FFmpeg 兼容性修复（2026-12-04）
+- GitHub Actions 第 5 次运行中，Ubuntu Python 3.12/3.13、macOS Python 3.12 已通过；macOS Python 3.13 的 78 项测试中 77 项通过，唯一失败为音乐混音 FFmpeg 子进程执行 `apad=whole_dur=...` 超过 300 秒。该失败是实际兼容性问题，不能当作偶发网络错误忽略。
+- 改为 `adelay + apad` 生成延迟后的音乐与尾部静音，使用有限的视频流配合 FFmpeg `-shortest` 结束输出。这样让视频帧数作为最终时长权威，不依赖不同 FFmpeg 构建对 `apad=whole_dur` 时间戳的处理。补充测试检查成品末尾确实是静音，且此前已有的音频起点延迟检查仍保留。
+- 本修复尚待新的六平台 Actions 运行验证；不能仅凭 Linux 本地 FFmpeg 7.1.5 通过就宣布跨平台完成。
