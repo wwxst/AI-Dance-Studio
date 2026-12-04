@@ -4,6 +4,8 @@ import mimetypes
 import os
 import sqlite3
 import time
+from decimal import Decimal, ROUND_CEILING
+from urllib.parse import urlsplit
 from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -79,33 +81,72 @@ class Workflow:
     def __init__(
         self, root, provider=None, *, budget_units=1, poll_interval=1,
         asset_store=None, asset_url_ttl_seconds=3600, result_url_hosts=(),
-        download_opener=None,
+        download_opener=None, paid_mode=False, paid_budget_microusd=None,
     ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.provider = provider if provider is not None else FakeProvider(self.root / 'fake-remote.db')
         if not isinstance(self.provider, Provider):
             raise TypeError('provider must implement the Provider contract')
-        if self.provider.is_mock is not True:
-            raise ValueError('P3C permits mock providers only; real submissions remain disabled until P3E')
+        if type(self.provider.is_mock) is not bool:
+            raise TypeError('provider is_mock must be a boolean')
         if not isinstance(self.provider.capabilities, ProviderCapabilities):
             raise TypeError('provider capabilities must use ProviderCapabilities')
         if (self.provider.capabilities.provider != self.provider.name
                 or self.provider.capabilities.model != self.provider.model):
             raise ValueError('provider identity does not match its declared capabilities')
+        if type(paid_mode) is not bool:
+            raise TypeError('paid_mode must be an explicit boolean')
+        self.paid_mode = paid_mode
         self.asset_store = asset_store if asset_store is not None else FakeTOS(self.root / 'fake-tos')
         if not isinstance(self.asset_store, AssetStore):
             raise TypeError('asset_store must implement the AssetStore contract')
-        if self.asset_store.is_mock is not True:
-            raise ValueError('P3C permits FakeTOS only; real object storage remains disabled until P3E')
+        if type(self.asset_store.is_mock) is not bool:
+            raise TypeError('asset_store is_mock must be a boolean')
+
+        if self.provider.is_mock:
+            if paid_mode:
+                raise ValueError('paid_mode is only valid with a real provider')
+            if self.asset_store.is_mock is not True:
+                raise ValueError('mock providers must use FakeTOS')
+            if paid_budget_microusd is not None:
+                raise ValueError('paid budget is only valid in paid_mode')
+        else:
+            if not paid_mode:
+                raise ValueError('real submissions remain disabled until explicit paid_mode=True')
+            if self.asset_store.is_mock is not False:
+                raise ValueError('paid_mode requires a real TOS AssetStore; FakeTOS is not allowed')
+            if type(paid_budget_microusd) is not int or paid_budget_microusd <= 0:
+                raise ValueError('paid_mode requires a positive integer paid_budget_microusd')
+            if self.provider.capabilities.price_per_output_second_usd is None:
+                raise ValueError('paid provider must declare a verified per-output-second price')
+            if asset_url_ttl_seconds < 12 * 60 * 60:
+                raise ValueError('paid_mode requires input URL TTL of at least 12 hours')
+            validate_store = getattr(self.asset_store, 'validate_configuration', None)
+            if callable(validate_store):
+                validate_store()
+            preflight = getattr(self.provider, 'preflight', None)
+            if callable(preflight):
+                preflight()
+        self.paid_budget_microusd = paid_budget_microusd
+
         if type(asset_url_ttl_seconds) is not int or not 60 <= asset_url_ttl_seconds <= 7 * 86400:
             raise ValueError('asset URL TTL must be between 60 seconds and 7 days')
         if isinstance(result_url_hosts, str):
             raise TypeError('result_url_hosts must be an iterable of exact host names')
+        hosts = []
+        for host in result_url_hosts:
+            if not isinstance(host, str) or not host or host != host.lower() or '*' in host:
+                raise ValueError('result_url_hosts must contain exact lowercase host names')
+            parsed = urlsplit('//' + host)
+            if (
+                not parsed.hostname or parsed.hostname != host
+                or parsed.path or parsed.query or parsed.fragment or parsed.port is not None
+            ):
+                raise ValueError('result_url_hosts must contain host names only, without scheme or port')
+            hosts.append(host)
         self.asset_url_ttl_seconds = asset_url_ttl_seconds
-        self.result_url_hosts = frozenset(result_url_hosts)
-        if any(not isinstance(host, str) or not host for host in self.result_url_hosts):
-            raise ValueError('result_url_hosts must contain exact non-empty host names')
+        self.result_url_hosts = frozenset(hosts)
         self.download_opener = download_opener
         if type(budget_units) is not int or budget_units < 1 or not 0 <= poll_interval <= 60:
             raise ValueError('invalid simulation settings')
@@ -120,13 +161,86 @@ class Workflow:
             db.execute('PRAGMA synchronous=FULL')
             yield db
 
-    def enqueue(self, version, photo):
+    @staticmethod
+    def _paid_budget_used_db(db):
+        rows = db.execute(
+            """SELECT p.approved_cost_microusd,a.actual_cost_microusd,a.cost_status
+               FROM paid_approvals p
+               LEFT JOIN attempts a ON a.job_id=p.job_id"""
+        ).fetchall()
+        used = 0
+        for row in rows:
+            if row['cost_status'] == 'reconciled' and row['actual_cost_microusd'] is not None:
+                used += row['actual_cost_microusd']
+            else:
+                used += row['approved_cost_microusd']
+        return used
+
+    def paid_budget_status(self):
+        if not self.paid_mode:
+            return {'paid_mode': False, 'budget_microusd': 0, 'used_microusd': 0,
+                    'remaining_microusd': 0, 'pending_reconciliation': 0}
+        with self.db() as db:
+            used = self._paid_budget_used_db(db)
+            pending = db.execute(
+                """SELECT count(*) FROM paid_approvals p
+                   LEFT JOIN attempts a ON a.job_id=p.job_id
+                   WHERE a.id IS NULL OR a.cost_status!='reconciled'"""
+            ).fetchone()[0]
+        return {
+            'paid_mode': True,
+            'budget_microusd': self.paid_budget_microusd,
+            'used_microusd': used,
+            'remaining_microusd': max(0, self.paid_budget_microusd - used),
+            'pending_reconciliation': pending,
+            'over_budget': used > self.paid_budget_microusd,
+        }
+
+    def _paid_estimate(self, version, config, approved_cost_microusd):
+        approved = config.get('approved_model')
+        if not isinstance(approved, dict):
+            raise ValueError('paid jobs require an approved_model in the frozen template')
+        expected = {
+            'provider': self.provider.name,
+            'model': self.provider.model,
+        }
+        for key, value in expected.items():
+            if approved.get(key) != value:
+                raise ValueError(f'approved_model {key} does not match the configured provider')
+        if approved.get('api_version') != '2024-06-06' or approved.get('region') != 'ap-singapore-1':
+            raise ValueError('approved_model API version or region does not match DreamActor M2.0')
+        if type(approved_cost_microusd) is not int or approved_cost_microusd <= 0:
+            raise ValueError('paid jobs require a positive integer approved_cost_microusd')
+        dance_path = Path(version) / config['assets']['dance']['path']
+        media = probe_video(dance_path)
+        duration = Decimal(str(media['duration_seconds']))
+        price = self.provider.capabilities.price_per_output_second_usd
+        estimate = int(
+            (duration * price * Decimal(1_000_000)).to_integral_value(rounding=ROUND_CEILING)
+        )
+        if approved_cost_microusd < estimate:
+            raise ValueError(
+                f'approved cost {approved_cost_microusd} micro-USD is below the estimated {estimate} micro-USD'
+            )
+        return estimate
+
+    def enqueue(self, version, photo, *, approved_cost_microusd=None):
         with scheduler_lock(self.root / 'scheduler.lock'):
             version = Path(version).resolve(strict=True)
             config, frozen = _load(version)
             expected = self.root / 'templates' / config['template_id'] / f"v{config['version']}"
             if version != expected:
                 raise ValueError('template must be in the local version store')
+            estimate = None
+            if self.provider.is_mock:
+                if approved_cost_microusd is not None:
+                    raise ValueError('mock jobs do not accept paid cost approvals')
+            else:
+                estimate = self._paid_estimate(version, config, approved_cost_microusd)
+                with self.db() as db:
+                    used = self._paid_budget_used_db(db)
+                    if used + approved_cost_microusd > self.paid_budget_microusd:
+                        raise ValueError('paid budget approval would exceed the configured local budget')
             job_id = uuid4().hex
             folder = self.root / 'jobs' / job_id
             (folder / 'input').mkdir(parents=True)
@@ -138,7 +252,47 @@ class Workflow:
                 db.execute('''INSERT INTO jobs(id,phase,mock,template_path,snapshot_json,snapshot_hash,input_hash,created_at,updated_at)
                               VALUES (?,?,?,?,?,?,?,?,?)''', (job_id, 'queued', int(self.provider.is_mock), str(version.relative_to(self.root)),
                               canonical(frozen).decode(), frozen['sha256'], digest(input_path), now, now))
+                if not self.provider.is_mock:
+                    db.execute(
+                        """INSERT INTO paid_approvals(
+                            job_id,estimated_cost_microusd,approved_cost_microusd,currency,approved_at
+                        ) VALUES (?,?,?,'USD',?)""",
+                        (job_id, estimate, approved_cost_microusd, now),
+                    )
             return job_id
+
+    def record_actual_cost(self, job_id, actual_cost_microusd):
+        """Reconcile a completed paid task against the provider's actual billing record."""
+        if not self.paid_mode:
+            raise ValueError('cost reconciliation is only available in paid_mode')
+        if type(actual_cost_microusd) is not int or actual_cost_microusd < 0:
+            raise ValueError('actual cost must be a non-negative integer in micro-USD')
+        with scheduler_lock(self.root / 'scheduler.lock'), self.db() as db:
+            job = db.execute('SELECT phase,mock,active_attempt_id FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if job is None:
+                raise KeyError(job_id)
+            if job['mock'] or job['phase'] not in ('succeeded','failed','cancelled','result_unavailable'):
+                raise ValueError('only terminal real-provider jobs can have actual cost recorded')
+            approval = db.execute(
+                'SELECT estimated_cost_microusd,approved_cost_microusd FROM paid_approvals WHERE job_id=?',
+                (job_id,),
+            ).fetchone()
+            if approval is None or not job['active_attempt_id']:
+                raise ValueError('paid approval or provider attempt is missing')
+            changed = db.execute(
+                """UPDATE attempts SET actual_cost_microusd=?,cost_currency='USD',cost_status='reconciled'
+                   WHERE id=?""",
+                (actual_cost_microusd, job['active_attempt_id']),
+            ).rowcount
+            if not changed:
+                raise ValueError('provider attempt is missing')
+            return {
+                'job_id': job_id,
+                'estimated_cost_microusd': approval['estimated_cost_microusd'],
+                'approved_cost_microusd': approval['approved_cost_microusd'],
+                'actual_cost_microusd': actual_cost_microusd,
+                'over_approved': actual_cost_microusd > approval['approved_cost_microusd'],
+            }
 
     def reconcile_storage(self, grace_seconds=3600):
         """Remove stale job temporaries/orphan directories and report artifact integrity."""
@@ -153,21 +307,32 @@ class Workflow:
             result = dict(row)
             attempt = db.execute('SELECT * FROM attempts WHERE id=?', (row['active_attempt_id'],)).fetchone()
             result['attempt'] = dict(attempt) if attempt else None
+            approval = db.execute('SELECT * FROM paid_approvals WHERE job_id=?', (job_id,)).fetchone()
+            result['paid_approval'] = dict(approval) if approval else None
             return result
 
     def get(self, job_id):
         """Return job state with temporary result URLs redacted for CLI/UI safety."""
         result = self._get(job_id)
         if result['attempt'] and result['attempt'].get('result_uri'):
+            try:
+                result['attempt']['result_host'] = urlsplit(result['attempt']['result_uri']).hostname
+            except ValueError:
+                result['attempt']['result_host'] = None
             result['attempt']['result_uri'] = '[redacted]'
         return result
 
     def cancel(self, job_id):
-        with self.db() as db:
+        with scheduler_lock(self.root / 'scheduler.lock'), self.db() as db:
+            row = db.execute('SELECT phase,active_attempt_id FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(job_id)
             changed = db.execute('''UPDATE jobs SET cancel_requested=1,
                 phase=CASE WHEN phase IN ('queued','preparing') THEN 'cancelled' ELSE phase END, updated_at=?
                 WHERE id=? AND phase IN ('queued','preparing','submitting','submission_unknown','polling','downloading','rendering')''',
                 (time.time(), job_id)).rowcount
+            if changed and row['phase'] in ('queued','preparing') and not row['active_attempt_id']:
+                db.execute('DELETE FROM paid_approvals WHERE job_id=?', (job_id,))
         return bool(changed)
 
     def _phase(self, db, job_id, phase, error=None):
@@ -258,8 +423,8 @@ class Workflow:
         )
 
     def _request(self, job_id, config, prepared_path, dance_path):
-        if not self.provider.is_mock:
-            raise ValueError('real provider requests are disabled until P3E')
+        if bool(self.provider.is_mock) != bool(self._get(job_id)['mock']):
+            raise ValueError('job mock flag does not match configured provider')
         image_path = Path(prepared_path).resolve(strict=True)
         dance_path = Path(dance_path).resolve(strict=True)
         with Image.open(image_path) as image:
@@ -290,14 +455,29 @@ class Workflow:
             extension=extension, width=dance['width'], height=dance['height'],
             duration_ms=round(dance['duration_seconds'] * 1000),
         )
+        if self.provider.is_mock:
+            model_id = self.provider.model
+            api_version = 'local-v1'
+            region = self.provider.account_scope
+            options = {}
+        else:
+            approved = config.get('approved_model')
+            if not isinstance(approved, dict):
+                raise ValueError('real jobs require approved_model in the frozen template')
+            if approved.get('provider') != self.provider.name or approved.get('model') != self.provider.model:
+                raise ValueError('template approved_model does not match the configured provider')
+            model_id = approved['model']
+            api_version = approved['api_version']
+            region = approved['region']
+            options = approved.get('parameters', {})
         return GenerationRequest(
             correlation_id=job_id,
-            model_id=self.provider.model,
-            api_version='local-v1',
-            region=self.provider.account_scope,
+            model_id=model_id,
+            api_version=api_version,
+            region=region,
             image=image_asset,
             dance=dance_asset,
-            options={},
+            options=options,
         )
 
     def _cleanup_pending_assets(self):
@@ -391,6 +571,13 @@ class Workflow:
             os.replace(temp, output)
             prepared_hash = digest(output)
             dance_path = version / config['assets']['dance']['path']
+            if not self.provider.is_mock:
+                with self.db() as db:
+                    approval = db.execute(
+                        'SELECT * FROM paid_approvals WHERE job_id=?', (job_id,)
+                    ).fetchone()
+                if approval is None:
+                    raise ValueError('paid job is missing its persisted cost approval')
             request = self._request(job_id, config, output, dance_path)
             # Provider validation is local-only and occurs before reserving/submitting.
             self.provider.validate(request)
@@ -398,24 +585,61 @@ class Workflow:
             self._mark_job_assets_for_cleanup(job_id)
             with self.db() as db:
                 db.execute("UPDATE jobs SET phase='failed',error=?,updated_at=? WHERE id=? AND phase='preparing'", (type(exc).__name__, time.time(), job_id))
+                if not self.provider.is_mock:
+                    db.execute(
+                        """DELETE FROM paid_approvals WHERE job_id=?
+                           AND NOT EXISTS (SELECT 1 FROM attempts WHERE attempts.job_id=paid_approvals.job_id)""",
+                        (job_id,),
+                    )
             return
 
         attempt = uuid4().hex
         changed = 0
+        cancelled_before_submit = False
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             reserved = db.execute('SELECT coalesce(sum(reserved_units),0) FROM attempts').fetchone()[0]
-            if reserved + 1 <= self.budget_units:
+            approval = None
+            if not self.provider.is_mock:
+                approval = db.execute(
+                    'SELECT estimated_cost_microusd FROM paid_approvals WHERE job_id=?',
+                    (job_id,),
+                ).fetchone()
+                paid_used = self._paid_budget_used_db(db)
+                if approval is None or paid_used > self.paid_budget_microusd:
+                    self._phase(db, job_id, 'failed', 'PaidBudgetExceededOrApprovalMissing')
+                    db.execute(
+                        """DELETE FROM paid_approvals WHERE job_id=?
+                           AND NOT EXISTS (SELECT 1 FROM attempts WHERE attempts.job_id=paid_approvals.job_id)""",
+                        (job_id,),
+                    )
+                elif reserved + 1 <= self.budget_units:
+                    changed = db.execute("UPDATE jobs SET phase='submitting',active_attempt_id=?,prepared_hash=?,updated_at=? WHERE id=? AND phase='preparing' AND cancel_requested=0",
+                                         (attempt, prepared_hash, time.time(), job_id)).rowcount
+            elif reserved + 1 <= self.budget_units:
                 changed = db.execute("UPDATE jobs SET phase='submitting',active_attempt_id=?,prepared_hash=?,updated_at=? WHERE id=? AND phase='preparing' AND cancel_requested=0",
                                      (attempt, prepared_hash, time.time(), job_id)).rowcount
-                if changed:
-                    db.execute('''INSERT INTO attempts(
-                        id,job_id,provider,model,account_scope,state,reserved_units,provider_status
-                    ) VALUES (?,?,?,?,?,?,1,'submitting')''',
-                               (attempt, job_id, self.provider.name, request.model_id, self.provider.account_scope, 'submitting'))
+
+            if changed:
+                estimated = approval['estimated_cost_microusd'] if approval else None
+                db.execute('''INSERT INTO attempts(
+                    id,job_id,provider,model,account_scope,state,reserved_units,provider_status,
+                    estimated_cost_microusd,cost_currency,cost_status
+                ) VALUES (?,?,?,?,?,?,1,'submitting',?,?,?)''',
+                           (attempt, job_id, self.provider.name, request.model_id, self.provider.account_scope,
+                            'submitting', estimated, 'USD' if estimated is not None else None,
+                            'approved' if estimated is not None else 'unknown'))
+            else:
+                row = db.execute('SELECT cancel_requested,phase FROM jobs WHERE id=?', (job_id,)).fetchone()
+                if row and row['cancel_requested'] and row['phase'] == 'preparing':
+                    self._phase(db, job_id, 'cancelled')
+                    if not self.provider.is_mock:
+                        db.execute('DELETE FROM paid_approvals WHERE job_id=?', (job_id,))
+                    cancelled_before_submit = True
 
         if not changed:
-            self._mark_job_assets_for_cleanup(job_id)
+            if cancelled_before_submit:
+                self._mark_job_assets_for_cleanup(job_id)
             return
 
         # No SQLite transaction spans the external call. Any ambiguous outcome is durable
@@ -594,14 +818,15 @@ class Workflow:
     def _local(self, job_id, phase):
         job = self._get(job_id)
         folder = self.root / 'jobs' / job_id
-        raw = folder / 'raw' / 'mock.mp4'
-        output = folder / 'output' / 'mock.mp4'
+        artifact_name = 'mock.mp4' if job['mock'] else 'provider.mp4'
+        raw = folder / 'raw' / artifact_name
+        output = folder / 'output' / artifact_name
         temp = None
         try:
             if phase == 'downloading':
                 attempt = job['attempt']
-                if not job['mock'] or not self.provider.is_mock:
-                    raise ValueError('P3C local result path accepts mock providers only')
+                if bool(job['mock']) != bool(self.provider.is_mock):
+                    raise ValueError('job mock flag does not match configured provider')
                 if not attempt or attempt['state'] != 'ready' or not attempt['result_uri']:
                     raise ValueError('provider result identity is missing')
                 reference = folder / 'prepared' / 'reference.png'
@@ -625,7 +850,7 @@ class Workflow:
                     expiry = attempt.get('result_expires_at')
                     if expiry is not None and expiry <= time.time():
                         raise DownloadError('provider result URL expired; refresh is required')
-                    if result_uri == f"fake://result/{attempt['remote_id']}":
+                    if job['mock'] and result_uri == f"fake://result/{attempt['remote_id']}":
                         fixture(reference, temp)
                         probe_video(temp)
                         os.replace(temp, raw)
