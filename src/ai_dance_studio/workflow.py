@@ -11,6 +11,8 @@ from uuid import uuid4
 from PIL import Image
 
 from .asset import MAX_BYTES, reference_image
+from .asset_store import AssetStore, FakeTOS, PresignedGet, StoredObject
+from .download import DownloadError, download_to_file
 from .database import initialize_database
 from .model import FakeProvider, Rejected
 from .package import _copy, _load
@@ -74,19 +76,35 @@ def digest(path):
 
 
 class Workflow:
-    def __init__(self, root, provider=None, *, budget_units=1, poll_interval=1):
+    def __init__(
+        self, root, provider=None, *, budget_units=1, poll_interval=1,
+        asset_store=None, asset_url_ttl_seconds=3600, result_url_hosts=(),
+        download_opener=None,
+    ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.provider = provider if provider is not None else FakeProvider(self.root / 'fake-remote.db')
         if not isinstance(self.provider, Provider):
             raise TypeError('provider must implement the Provider contract')
         if self.provider.is_mock is not True:
-            raise ValueError('P3B permits mock providers only; real submissions remain disabled until P3E')
+            raise ValueError('P3C permits mock providers only; real submissions remain disabled until P3E')
         if not isinstance(self.provider.capabilities, ProviderCapabilities):
             raise TypeError('provider capabilities must use ProviderCapabilities')
         if (self.provider.capabilities.provider != self.provider.name
                 or self.provider.capabilities.model != self.provider.model):
             raise ValueError('provider identity does not match its declared capabilities')
+        self.asset_store = asset_store if asset_store is not None else FakeTOS(self.root / 'fake-tos')
+        if not isinstance(self.asset_store, AssetStore):
+            raise TypeError('asset_store must implement the AssetStore contract')
+        if self.asset_store.is_mock is not True:
+            raise ValueError('P3C permits FakeTOS only; real object storage remains disabled until P3E')
+        if type(asset_url_ttl_seconds) is not int or not 60 <= asset_url_ttl_seconds <= 7 * 86400:
+            raise ValueError('asset URL TTL must be between 60 seconds and 7 days')
+        if isinstance(result_url_hosts, str):
+            raise TypeError('result_url_hosts must be an iterable of exact host names')
+        self.asset_url_ttl_seconds = asset_url_ttl_seconds
+        self.result_url_hosts = frozenset(result_url_hosts)
+        self.download_opener = download_opener
         if type(budget_units) is not int or budget_units < 1 or not 0 <= poll_interval <= 60:
             raise ValueError('invalid simulation settings')
         self.budget_units, self.poll_interval = budget_units, poll_interval
@@ -161,6 +179,7 @@ class Workflow:
     def tick(self):
         """Perform one due operation. P3B is mock-only and never invokes a paid provider."""
         with scheduler_lock(self.root / 'scheduler.lock'):
+            self._cleanup_pending_assets()
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 self._recover(db)
@@ -184,6 +203,55 @@ class Workflow:
                 return candidate['id']
             return None
 
+    def _upload_asset(
+        self, path, *, purpose, job_id=None, mime_type, extension,
+        width=None, height=None, duration_ms=None,
+    ):
+        path = Path(path).resolve(strict=True)
+        checksum = digest(path)
+        if purpose == 'dance_cache':
+            if job_id is not None:
+                raise ValueError('dance cache assets cannot belong to a job')
+            object_key = f'cache/dance/{checksum}{extension}'
+        elif purpose == 'job_input' and job_id:
+            object_key = f'jobs/{job_id}/reference-{checksum}{extension}'
+        else:
+            raise ValueError('invalid asset object purpose')
+
+        stored = self.asset_store.put_file(path, object_key, mime_type)
+        expected = (object_key, checksum, path.stat().st_size, mime_type)
+        actual = (stored.object_key, stored.sha256, stored.size_bytes, stored.mime_type)
+        if not isinstance(stored, StoredObject) or actual != expected:
+            raise ValueError('asset store returned mismatched object metadata')
+
+        with self.db() as db:
+            row = db.execute(
+                'SELECT sha256,size_bytes,mime_type,purpose,job_id FROM asset_objects WHERE object_key=?',
+                (object_key,),
+            ).fetchone()
+            expected_row = (checksum, stored.size_bytes, mime_type, purpose, job_id)
+            if row is not None and tuple(row) != expected_row:
+                raise ValueError('asset database metadata conflicts with object')
+            db.execute(
+                """INSERT OR IGNORE INTO asset_objects(
+                    object_key,sha256,size_bytes,mime_type,purpose,job_id,created_at,delete_pending
+                ) VALUES (?,?,?,?,?,?,?,0)""",
+                (object_key, checksum, stored.size_bytes, mime_type, purpose, job_id, time.time()),
+            )
+
+        signed = self.asset_store.presign_get(object_key, self.asset_url_ttl_seconds)
+        if not isinstance(signed, PresignedGet):
+            raise TypeError('asset store must return PresignedGet')
+        return AssetReference(
+            uri=signed.uri,
+            sha256=checksum,
+            mime_type=mime_type,
+            size_bytes=stored.size_bytes,
+            width=width,
+            height=height,
+            duration_ms=duration_ms,
+        )
+
     def _request(self, job_id, config, prepared_path, dance_path):
         if not self.provider.is_mock:
             raise ValueError('real provider requests are disabled until P3E')
@@ -203,21 +271,18 @@ class Workflow:
             mime_type = mimetypes.guess_type(dance_path.name)[0]
         if not mime_type:
             raise ValueError('cannot determine dance asset MIME type')
-        image_asset = AssetReference(
-            uri=image_path.as_uri(),
-            sha256=digest(image_path),
-            mime_type='image/png',
-            size_bytes=image_path.stat().st_size,
-            width=width,
-            height=height,
+        extension = {
+            'video/mp4': '.mp4',
+            'video/quicktime': '.mov',
+            'video/webm': '.webm',
+        }.get(mime_type, '.bin')
+        image_asset = self._upload_asset(
+            image_path, purpose='job_input', job_id=job_id,
+            mime_type='image/png', extension='.png', width=width, height=height,
         )
-        dance_asset = AssetReference(
-            uri=dance_path.as_uri(),
-            sha256=digest(dance_path),
-            mime_type=mime_type,
-            size_bytes=dance_path.stat().st_size,
-            width=dance['width'],
-            height=dance['height'],
+        dance_asset = self._upload_asset(
+            dance_path, purpose='dance_cache', mime_type=mime_type,
+            extension=extension, width=dance['width'], height=dance['height'],
             duration_ms=round(dance['duration_seconds'] * 1000),
         )
         return GenerationRequest(
@@ -229,6 +294,55 @@ class Workflow:
             dance=dance_asset,
             options={},
         )
+
+    def _cleanup_pending_assets(self):
+        """Retry deletions only for per-job input objects known to be terminal."""
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT object_key FROM asset_objects WHERE purpose='job_input' AND delete_pending=1"
+            ).fetchall()
+        errors = []
+        for row in rows:
+            object_key = row['object_key']
+            try:
+                self.asset_store.delete(object_key)
+            except Exception as exc:
+                errors.append({'object_key': object_key, 'error': type(exc).__name__})
+                continue
+            with self.db() as db:
+                db.execute(
+                    "DELETE FROM asset_objects WHERE object_key=? AND delete_pending=1",
+                    (object_key,),
+                )
+        return errors
+
+    def _mark_job_assets_for_cleanup(self, job_id):
+        with self.db() as db:
+            db.execute(
+                "UPDATE asset_objects SET delete_pending=1 WHERE job_id=? AND purpose='job_input'",
+                (job_id,),
+            )
+        return self._cleanup_pending_assets()
+
+    def reconcile_assets(self):
+        """Retry terminal-job cleanup and remove untracked per-job upload orphans."""
+        with scheduler_lock(self.root / 'scheduler.lock'):
+            errors = self._cleanup_pending_assets()
+            with self.db() as db:
+                known = {
+                    row['object_key']
+                    for row in db.execute("SELECT object_key FROM asset_objects")
+                }
+            removed_orphans = []
+            for object_key in self.asset_store.list_keys('jobs/'):
+                if object_key in known:
+                    continue
+                try:
+                    self.asset_store.delete(object_key)
+                    removed_orphans.append(object_key)
+                except Exception as exc:
+                    errors.append({'object_key': object_key, 'error': type(exc).__name__})
+            return {'removed_orphan_objects': removed_orphans, 'cleanup_errors': errors}
 
     def _prepare_submit(self, job_id):
         job = self._get(job_id)
@@ -253,6 +367,7 @@ class Workflow:
             # Provider validation is local-only and occurs before reserving/submitting.
             self.provider.validate(request)
         except Exception as exc:
+            self._mark_job_assets_for_cleanup(job_id)
             with self.db() as db:
                 db.execute("UPDATE jobs SET phase='failed',error=?,updated_at=? WHERE id=? AND phase='preparing'", (type(exc).__name__, time.time(), job_id))
             return
@@ -266,6 +381,7 @@ class Workflow:
             changed = db.execute("UPDATE jobs SET phase='submitting',active_attempt_id=?,prepared_hash=?,updated_at=? WHERE id=? AND phase='preparing' AND cancel_requested=0",
                                  (attempt, prepared_hash, time.time(), job_id)).rowcount
             if not changed:
+                self._mark_job_assets_for_cleanup(job_id)
                 return
             db.execute('''INSERT INTO attempts(
                 id,job_id,provider,model,account_scope,state,reserved_units,provider_status
@@ -293,6 +409,7 @@ class Workflow:
                     error=?,error_code=?,error_category='submission' WHERE id=?""",
                     (outcome.code, outcome.code, attempt))
                 self._phase(db, job_id, 'failed', outcome.code)
+            self._mark_job_assets_for_cleanup(job_id)
         else:
             # SubmissionUnknown and malformed provider responses both require manual review.
             with self.db() as db:
@@ -324,6 +441,7 @@ class Workflow:
                 with self.db() as db:
                     db.execute("UPDATE attempts SET state='cancelled',provider_status='cancelled',reserved_units=0 WHERE id=?", (attempt['id'],))
                     self._phase(db, job_id, 'cancelled')
+                self._mark_job_assets_for_cleanup(job_id)
                 return
             if isinstance(cancellation, CancelPending):
                 with self.db() as db:
@@ -350,16 +468,19 @@ class Workflow:
                     result_expires_at=?,reserved_units=0,error=NULL,error_code=NULL,error_category=NULL WHERE id=?""",
                     (status.result_uri, expiry, attempt['id']))
                 self._phase(db, job_id, 'downloading')
+            self._mark_job_assets_for_cleanup(job_id)
         elif isinstance(status, PollFailed):
             with self.db() as db:
                 db.execute("""UPDATE attempts SET state='failed',provider_status='failed',reserved_units=0,
                     error=?,error_code=?,error_category='remote_failure' WHERE id=?""",
                     (status.code, status.code, attempt['id']))
                 self._phase(db, job_id, 'failed', status.code)
+            self._mark_job_assets_for_cleanup(job_id)
         elif isinstance(status, PollCancelled):
             with self.db() as db:
                 db.execute("UPDATE attempts SET state='cancelled',provider_status='cancelled',reserved_units=0 WHERE id=?", (attempt['id'],))
                 self._phase(db, job_id, 'cancelled')
+            self._mark_job_assets_for_cleanup(job_id)
         elif isinstance(status, PollUnavailable):
             # Unavailable does not prove remote termination: retain the reservation.
             with self.db() as db:
@@ -402,6 +523,8 @@ class Workflow:
                     self._phase(db, job_id, 'failed', 'mock service confirms no submission')
                     outcome = 'confirmed_mock_absence'
                 db.execute('INSERT INTO resolutions(job_id,outcome,created_at) VALUES (?,?,?)', (job_id,outcome,time.time()))
+            if not ids:
+                self._mark_job_assets_for_cleanup(job_id)
             return outcome
 
     def retry_local(self, job_id):
@@ -415,20 +538,45 @@ class Workflow:
         folder = self.root / 'jobs' / job_id
         raw = folder / 'raw' / 'mock.mp4'
         output = folder / 'output' / 'mock.mp4'
+        temp = None
         try:
             if phase == 'downloading':
                 attempt = job['attempt']
                 if not job['mock'] or not self.provider.is_mock:
-                    raise ValueError('P3B local fixture path accepts mock providers only')
-                if not attempt or attempt['state'] != 'ready' or attempt['result_uri'] != f"fake://result/{attempt['remote_id']}":
-                    raise ValueError('fake provider result identity mismatch')
+                    raise ValueError('P3C local result path accepts mock providers only')
+                if not attempt or attempt['state'] != 'ready' or not attempt['result_uri']:
+                    raise ValueError('provider result identity is missing')
                 reference = folder / 'prepared' / 'reference.png'
                 if digest(reference) != job['prepared_hash']:
                     raise ValueError('reference changed')
                 raw.parent.mkdir(exist_ok=True)
                 temp = raw.with_name('pending.mp4')
-                fixture(reference, temp)
-                os.replace(temp, raw)
+                temp.unlink(missing_ok=True)
+
+                # A crash after atomic publication but before the artifact DB commit
+                # leaves a complete raw file. Validate and commit it rather than
+                # depending on a short-lived result URL being reusable.
+                if raw.is_file():
+                    try:
+                        probe_video(raw)
+                    except Exception:
+                        raw.unlink(missing_ok=True)
+
+                if not raw.is_file():
+                    result_uri = attempt['result_uri']
+                    if result_uri == f"fake://result/{attempt['remote_id']}":
+                        fixture(reference, temp)
+                        probe_video(temp)
+                        os.replace(temp, raw)
+                    elif result_uri.startswith('https://'):
+                        download_to_file(
+                            result_uri, temp, allowed_hosts=self.result_url_hosts,
+                            opener=self.download_opener,
+                        )
+                        probe_video(temp)
+                        os.replace(temp, raw)
+                    else:
+                        raise DownloadError('unsupported provider result URI scheme')
                 artifact, kind, next_phase = raw, 'raw', 'rendering'
             else:
                 if job['cancel_requested']:
@@ -446,6 +594,7 @@ class Workflow:
                 music_path = self.root / job['template_path'] / config['assets'][music]['path'] if music else None
                 output.parent.mkdir(parents=True, exist_ok=True)
                 temp = output.with_name('pending.mp4')
+                temp.unlink(missing_ok=True)
                 render(raw, temp, config['render'], music_path)
                 os.replace(temp, output)
                 artifact, kind, next_phase = output, 'output', 'succeeded'
@@ -454,12 +603,12 @@ class Workflow:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('INSERT OR REPLACE INTO artifacts VALUES (?,?,?)', (job_id,kind,checksum))
                 if kind == 'raw':
-                    # The temporary provider URL is no longer needed once the local
-                    # artifact has been fully written and its checksum committed.
                     db.execute('UPDATE attempts SET result_uri=NULL,result_expires_at=NULL WHERE id=?', (job['attempt']['id'],))
                 cancelled = db.execute('SELECT cancel_requested FROM jobs WHERE id=?', (job_id,)).fetchone()[0]
                 self._phase(db, job_id, 'render_paused' if cancelled else next_phase)
         except Exception as exc:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
             with self.db() as db:
                 self._phase(db, job_id, phase, type(exc).__name__)
 
