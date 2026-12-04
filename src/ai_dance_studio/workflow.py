@@ -353,15 +353,24 @@ class Workflow:
                     for row in db.execute("SELECT object_key FROM asset_objects")
                 }
             removed_orphans = []
-            for object_key in self.asset_store.list_keys('jobs/'):
-                if object_key in known:
-                    continue
-                try:
-                    self.asset_store.delete(object_key)
-                    removed_orphans.append(object_key)
-                except Exception as exc:
-                    errors.append({'object_key': object_key, 'error': type(exc).__name__})
-            return {'removed_orphan_objects': removed_orphans, 'cleanup_errors': errors}
+            removed_orphan_cache = []
+            for prefix, removed in (
+                ('jobs/', removed_orphans),
+                ('cache/dance/', removed_orphan_cache),
+            ):
+                for object_key in self.asset_store.list_keys(prefix):
+                    if object_key in known:
+                        continue
+                    try:
+                        self.asset_store.delete(object_key)
+                        removed.append(object_key)
+                    except Exception as exc:
+                        errors.append({'object_key': object_key, 'error': type(exc).__name__})
+            return {
+                'removed_orphan_objects': removed_orphans,
+                'removed_orphan_cache_objects': removed_orphan_cache,
+                'cleanup_errors': errors,
+            }
 
     def _prepare_submit(self, job_id):
         job = self._get(job_id)

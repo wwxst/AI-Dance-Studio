@@ -150,6 +150,20 @@ def test_fake_tos_does_not_overwrite_different_content(tmp_path):
         store.put_file(two, "cache/object", "application/octet-stream")
 
 
+def test_fake_tos_signed_read_detects_local_object_tampering(tmp_path):
+    source = tmp_path / "asset.bin"
+    source.write_bytes(b"original")
+    store = FakeTOS(tmp_path / "tos")
+    stored = store.put_file(source, "jobs/job-1/asset.bin", "application/octet-stream")
+    signed = store.presign_get(stored.object_key, 60)
+    object_path = store._path(stored.object_key)
+    object_path.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="integrity"):
+        store.read_presigned(signed.uri)
+    with pytest.raises(ValueError, match="integrity"):
+        store.presign_get(stored.object_key, 60)
+
+
 def test_workflow_uploads_signed_assets_and_records_hashes(asset_fixture):
     root, version, photo = asset_fixture
     provider = CapturingFakeProvider(root / "remote.db")
@@ -258,10 +272,12 @@ def test_asset_reconciliation_removes_untracked_job_uploads(asset_fixture):
     orphan = root / "orphan.png"
     orphan.write_bytes(b"orphaned upload")
     workflow.asset_store.put_file(orphan, "jobs/crashed-job/person.png", "image/png")
+    workflow.asset_store.put_file(orphan, "cache/dance/orphan-hash", "video/mp4")
 
     report = workflow.reconcile_assets()
     assert report == {
         "removed_orphan_objects": ["jobs/crashed-job/person.png"],
+        "removed_orphan_cache_objects": ["cache/dance/orphan-hash"],
         "cleanup_errors": [],
     }
     assert workflow.asset_store.list_keys("jobs/") == ()
