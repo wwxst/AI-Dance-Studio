@@ -4,8 +4,10 @@ import pytest
 from PIL import Image
 
 from ai_dance_studio.model import FakeProvider
+from dataclasses import replace
 from ai_dance_studio.provider import (
     CancelUnsupported,
+    Cancelled,
     GenerationRequest,
     PollCancelled,
     PollFailed,
@@ -14,6 +16,7 @@ from ai_dance_studio.provider import (
     PollUnavailable,
     PollUnknown,
     Provider,
+    RemoteTaskRef,
     SubmissionRejected,
     SubmissionUnknown,
 )
@@ -232,7 +235,34 @@ def test_ready_result_uri_is_stored_but_redacted_from_public_job_state(workflow_
 def test_fake_provider_cancel_is_explicitly_unsupported_in_workflow_contract(workflow_fixture):
     root, _, _ = workflow_fixture
     provider = FakeProvider(root / "cancel-remote.db")
-    assert isinstance(provider.cancel.__annotations__.get("return"), type) or callable(provider.cancel)
-    assert isinstance(provider.capabilities.supports_cancel, bool)
     assert provider.capabilities.supports_cancel is False
-    assert isinstance(provider.cancel.__name__, str)
+    result = provider.cancel(RemoteTaskRef("fake", "local", "remote-1"))
+    assert isinstance(result, CancelUnsupported)
+
+
+def test_provider_confirmed_remote_cancel_releases_reservation(workflow_fixture):
+    root, _, _ = workflow_fixture
+
+    class CancelableProvider(FakeProvider):
+        capabilities = replace(FakeProvider.capabilities, supports_cancel=True)
+
+        def __init__(self, database):
+            super().__init__(database)
+            self.cancel_calls = 0
+
+        def cancel(self, remote_task):
+            self.cancel_calls += 1
+            return Cancelled()
+
+    provider = CancelableProvider(root / "cancel-supported.db")
+    workflow, job = enqueue(workflow_fixture, provider)
+    workflow.tick()
+    assert workflow.get(job)["phase"] == "polling"
+    assert workflow.get(job)["attempt"]["reserved_units"] == 1
+    assert workflow.cancel(job)
+    workflow.tick()
+    state = workflow.get(job)
+    assert state["phase"] == "cancelled"
+    assert state["attempt"]["state"] == "cancelled"
+    assert state["attempt"]["reserved_units"] == 0
+    assert provider.cancel_calls == 1
