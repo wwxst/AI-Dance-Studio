@@ -104,6 +104,8 @@ class Workflow:
             raise TypeError('result_url_hosts must be an iterable of exact host names')
         self.asset_url_ttl_seconds = asset_url_ttl_seconds
         self.result_url_hosts = frozenset(result_url_hosts)
+        if any(not isinstance(host, str) or not host for host in self.result_url_hosts):
+            raise ValueError('result_url_hosts must contain exact non-empty host names')
         self.download_opener = download_opener
         if type(budget_units) is not int or budget_units < 1 or not 0 <= poll_interval <= 60:
             raise ValueError('invalid simulation settings')
@@ -177,8 +179,9 @@ class Workflow:
         db.execute("UPDATE jobs SET phase='submission_unknown',error='submission interrupted',updated_at=? WHERE phase='submitting'", (time.time(),))
 
     def tick(self):
-        """Perform one due operation. P3B is mock-only and never invokes a paid provider."""
+        """Perform one due operation using mock-only provider and object-store adapters."""
         with scheduler_lock(self.root / 'scheduler.lock'):
+            self._mark_terminal_assets_for_cleanup()
             self._cleanup_pending_assets()
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
@@ -212,7 +215,7 @@ class Workflow:
         if purpose == 'dance_cache':
             if job_id is not None:
                 raise ValueError('dance cache assets cannot belong to a job')
-            object_key = f'cache/dance/{checksum}{extension}'
+            object_key = f'cache/dance/{checksum}'
         elif purpose == 'job_input' and job_id:
             object_key = f'jobs/{job_id}/reference-{checksum}{extension}'
         else:
@@ -316,6 +319,19 @@ class Workflow:
                 )
         return errors
 
+    def _mark_terminal_assets_for_cleanup(self):
+        with self.db() as db:
+            db.execute(
+                """UPDATE asset_objects SET delete_pending=1
+                   WHERE purpose='job_input' AND job_id IN (
+                       SELECT j.id FROM jobs j
+                       LEFT JOIN attempts a ON a.id=j.active_attempt_id
+                       WHERE j.phase IN ('downloading','rendering','render_paused','succeeded','failed','cancelled')
+                         AND coalesce(a.state,'') NOT IN
+                             ('submitting','accepted','polling','submission_unknown','unavailable','cancel_pending')
+                   )"""
+            )
+
     def _mark_job_assets_for_cleanup(self, job_id):
         with self.db() as db:
             db.execute(
@@ -327,6 +343,7 @@ class Workflow:
     def reconcile_assets(self):
         """Retry terminal-job cleanup and remove untracked per-job upload orphans."""
         with scheduler_lock(self.root / 'scheduler.lock'):
+            self._mark_terminal_assets_for_cleanup()
             errors = self._cleanup_pending_assets()
             with self.db() as db:
                 known = {
@@ -373,20 +390,22 @@ class Workflow:
             return
 
         attempt = uuid4().hex
+        changed = 0
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             reserved = db.execute('SELECT coalesce(sum(reserved_units),0) FROM attempts').fetchone()[0]
-            if reserved + 1 > self.budget_units:
-                return
-            changed = db.execute("UPDATE jobs SET phase='submitting',active_attempt_id=?,prepared_hash=?,updated_at=? WHERE id=? AND phase='preparing' AND cancel_requested=0",
-                                 (attempt, prepared_hash, time.time(), job_id)).rowcount
-            if not changed:
-                self._mark_job_assets_for_cleanup(job_id)
-                return
-            db.execute('''INSERT INTO attempts(
-                id,job_id,provider,model,account_scope,state,reserved_units,provider_status
-            ) VALUES (?,?,?,?,?,?,1,'submitting')''',
-                       (attempt, job_id, self.provider.name, request.model_id, self.provider.account_scope, 'submitting'))
+            if reserved + 1 <= self.budget_units:
+                changed = db.execute("UPDATE jobs SET phase='submitting',active_attempt_id=?,prepared_hash=?,updated_at=? WHERE id=? AND phase='preparing' AND cancel_requested=0",
+                                     (attempt, prepared_hash, time.time(), job_id)).rowcount
+                if changed:
+                    db.execute('''INSERT INTO attempts(
+                        id,job_id,provider,model,account_scope,state,reserved_units,provider_status
+                    ) VALUES (?,?,?,?,?,?,1,'submitting')''',
+                               (attempt, job_id, self.provider.name, request.model_id, self.provider.account_scope))
+
+        if not changed:
+            self._mark_job_assets_for_cleanup(job_id)
+            return
 
         # No SQLite transaction spans the external call. Any ambiguous outcome is durable
         # and blocks automatic resubmission until explicit reconciliation.
