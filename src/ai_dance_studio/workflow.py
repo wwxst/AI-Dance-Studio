@@ -403,7 +403,7 @@ class Workflow:
                     db.execute('''INSERT INTO attempts(
                         id,job_id,provider,model,account_scope,state,reserved_units,provider_status
                     ) VALUES (?,?,?,?,?,?,1,'submitting')''',
-                               (attempt, job_id, self.provider.name, request.model_id, self.provider.account_scope))
+                               (attempt, job_id, self.provider.name, request.model_id, self.provider.account_scope, 'submitting'))
 
         if not changed:
             self._mark_job_assets_for_cleanup(job_id)
