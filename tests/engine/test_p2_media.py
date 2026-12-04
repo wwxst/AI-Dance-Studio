@@ -14,7 +14,7 @@ def make_video(path, *, size="361x641", duration=2, sar="1/1", vfr=False, audio=
     if vfr:
         vf = f"setpts='if(lt(N,20),N,20+(N-20)*2)',{vf}"
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-            "-i", f"testsrc2=size={size}:rate=25:duration={duration}"]
+            "-i", f"testsrc=size={size}:rate=25:duration={duration}"]
     if audio:
         args += ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={duration}"]
     args += ["-vf", vf, "-fps_mode", "vfr" if vfr else "cfr", "-c:v", "libx264",
@@ -30,8 +30,8 @@ def make_video(path, *, size="361x641", duration=2, sar="1/1", vfr=False, audio=
 def media(tmp_path):
     source = make_video(tmp_path / "source.mp4", duration=2, sar="4/3", vfr=True, audio=True)
     rotated = tmp_path / "rotated.mp4"
-    subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-c", "copy",
-                    "-metadata:s:v:0", "rotate=90", str(rotated)],
+    subprocess.run(["ffmpeg", "-v", "error", "-display_rotation", "90", "-i", str(source),
+                    "-c", "copy", str(rotated)],
                    check=True, timeout=30, capture_output=True)
     music = tmp_path / "music.wav"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
@@ -174,6 +174,23 @@ def test_download_rejects_oversize_and_truncation(tmp_path):
                          opener=FakeOpener(FakeResponse(b"ab", headers={"Content-Length": "3"})))
     assert not (tmp_path / "large.mp4").exists()
     assert not (tmp_path / "short.mp4").exists()
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_download_total_deadline(tmp_path):
+    import time
+
+    class SlowResponse(FakeResponse):
+        def read(self, size=-1):
+            time.sleep(0.02)
+            return super().read(size)
+
+    response = SlowResponse(b"slow")
+    with pytest.raises(DownloadError, match="time limit"):
+        download_to_file("https://cdn.example.test/file", tmp_path / "slow.mp4",
+                         allowed_hosts={"cdn.example.test"}, timeout=1, total_timeout=0.005,
+                         opener=FakeOpener(response))
+    assert response.closed and not (tmp_path / "slow.mp4").exists()
     assert not list(tmp_path.glob("*.part"))
 
 

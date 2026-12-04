@@ -126,8 +126,8 @@ def inspect(path):
     if abs(duration - expected_duration) > Fraction(1, 1000):
         raise ValueError("output duration does not match frame count")
     if audio:
-        if audio[0].get("codec_name") != "aac":
-            raise ValueError("unexpected output audio codec")
+        if audio[0].get("codec_name") != "aac" or int(audio[0].get("sample_rate", 0)) != 48000:
+            raise ValueError("unexpected output audio codec or sample rate")
         try:
             audio_duration = Fraction(audio[0]["duration"])
         except (TypeError, ValueError, KeyError, ZeroDivisionError):
@@ -217,10 +217,12 @@ def render(raw, destination, config, music=None):
                 raise ValueError("music source offset is beyond the audio")
             if delay >= duration * 1000:
                 raise ValueError("music delay exceeds video")
+            remaining = duration - Fraction(delay, 1000)
             audio_filter = (
                 f"[1:a:0]atrim=start={source_start / 1000:.3f},"
+                f"asetpts=PTS-STARTPTS,atrim=duration={_decimal(remaining)},"
                 f"asetpts=PTS-STARTPTS,adelay={delay}:all=1,"
-                f"apad,atrim=duration={_decimal(duration)},asetpts=PTS-STARTPTS[a]"
+                f"apad=whole_dur={_decimal(duration)}[a]"
             )
             run([
                 "-protocol_whitelist", "file,pipe", "-i", str(normalized),
