@@ -222,9 +222,11 @@ class Workflow:
             raise ValueError('invalid asset object purpose')
 
         stored = self.asset_store.put_file(path, object_key, mime_type)
+        if not isinstance(stored, StoredObject):
+            raise TypeError('asset store must return StoredObject')
         expected = (object_key, checksum, path.stat().st_size, mime_type)
         actual = (stored.object_key, stored.sha256, stored.size_bytes, stored.mime_type)
-        if not isinstance(stored, StoredObject) or actual != expected:
+        if actual != expected:
             raise ValueError('asset store returned mismatched object metadata')
 
         with self.db() as db:
@@ -546,6 +548,34 @@ class Workflow:
                 self._mark_job_assets_for_cleanup(job_id)
             return outcome
 
+    def refresh_result_url(self, job_id):
+        """Refresh an expired result URL by polling the same remote task; never resubmit."""
+        with scheduler_lock(self.root / 'scheduler.lock'):
+            job = self._get(job_id)
+            attempt = job['attempt']
+            if job['phase'] != 'downloading' or not attempt or not attempt['remote_id']:
+                raise ValueError('job is not waiting for a downloadable remote result')
+            remote = RemoteTaskRef(
+                provider=attempt['provider'],
+                account_scope=attempt['account_scope'],
+                remote_id=attempt['remote_id'],
+            )
+            try:
+                status = self.provider.poll(remote)
+            except Exception as exc:
+                raise RuntimeError(f'result URL refresh failed: {type(exc).__name__}') from None
+            if not isinstance(status, PollReady):
+                raise ValueError('provider did not return a ready result URL')
+            expiry = status.expires_at.timestamp() if status.expires_at else None
+            with self.db() as db:
+                db.execute(
+                    """UPDATE attempts SET result_uri=?,result_expires_at=?,error=NULL,
+                       error_code=NULL,error_category=NULL WHERE id=? AND state='ready'""",
+                    (status.result_uri, expiry, attempt['id']),
+                )
+                self._phase(db, job_id, 'downloading')
+            return status.expires_at
+
     def retry_local(self, job_id):
         with scheduler_lock(self.root / 'scheduler.lock'), self.db() as db:
             changed = db.execute("UPDATE jobs SET phase=CASE WHEN phase='render_paused' THEN 'rendering' ELSE phase END,error=NULL,cancel_requested=0,updated_at=? WHERE id=? AND (phase='render_paused' OR (phase IN ('downloading','rendering') AND error IS NOT NULL))", (time.time(),job_id)).rowcount
@@ -583,6 +613,9 @@ class Workflow:
 
                 if not raw.is_file():
                     result_uri = attempt['result_uri']
+                    expiry = attempt.get('result_expires_at')
+                    if expiry is not None and expiry <= time.time():
+                        raise DownloadError('provider result URL expired; refresh is required')
                     if result_uri == f"fake://result/{attempt['remote_id']}":
                         fixture(reference, temp)
                         probe_video(temp)

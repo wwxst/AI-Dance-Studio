@@ -2,6 +2,7 @@ import hashlib
 import os
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import pytest
@@ -362,6 +363,69 @@ def test_asset_cleanup_is_recovered_after_restart(asset_fixture):
     assert len(store.list_keys("jobs/")) == 1
 
     reopened = Workflow(root, asset_store=store, poll_interval=0)
-    reopened.tick()
+    reopened.reconcile_assets()
     assert store.list_keys("jobs/") == ()
     assert reopened.get(job)["phase"] == "downloading"
+
+
+
+def test_expired_result_url_can_be_refreshed_without_resubmission(asset_fixture):
+    root, version, photo = asset_fixture
+    result_bytes = (version / "assets" / "dance.mp4").read_bytes()
+
+    class RefreshingProvider(FakeProvider):
+        def __init__(self, database):
+            super().__init__(database)
+            self.poll_calls = 0
+            self.submit_calls = 0
+
+        def submit(self, request):
+            self.submit_calls += 1
+            return super().submit(request)
+
+        def poll(self, remote_task):
+            self.poll_calls += 1
+            if self.poll_calls == 1:
+                return PollReady(
+                    "https://cdn.example.test/expired.mp4",
+                    expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+                )
+            return PollReady(
+                "https://cdn.example.test/fresh.mp4",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            )
+
+    provider = RefreshingProvider(root / "remote.db")
+    opener = SequenceOpener([MemoryResponse(result_bytes)])
+    workflow = Workflow(
+        root, provider=provider, poll_interval=0,
+        result_url_hosts={"cdn.example.test"}, download_opener=opener,
+    )
+    job = workflow.enqueue(version, photo)
+    workflow.tick()
+    workflow.tick()
+    workflow.tick()
+
+    assert workflow.get(job)["phase"] == "downloading"
+    assert workflow.get(job)["error"] == "DownloadError"
+    assert provider.submit_calls == 1
+    workflow.refresh_result_url(job)
+    workflow.retry_local(job)
+    workflow.tick()
+
+    assert workflow.get(job)["phase"] == "rendering"
+    assert provider.submit_calls == 1
+    assert provider.poll_calls == 2
+    assert opener.calls == 1
+
+
+def test_fake_tos_symlink_source_is_rejected(tmp_path):
+    if os.name == "nt":
+        pytest.skip("symlink creation requires elevated Windows privileges")
+    store = FakeTOS(tmp_path / "tos")
+    source = tmp_path / "source"
+    source.write_bytes(b"private")
+    link = tmp_path / "link"
+    link.symlink_to(source)
+    with pytest.raises(ValueError, match="non-symlink"):
+        store.put_file(link, "jobs/job-1/file", "application/octet-stream")

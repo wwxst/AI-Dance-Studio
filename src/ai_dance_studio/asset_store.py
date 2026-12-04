@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import tempfile
 import time
+from contextlib import closing
 from typing import Protocol, runtime_checkable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -85,7 +86,7 @@ class FakeTOS:
             os.chmod(self.root, 0o700)
             os.chmod(self.objects_root, 0o700)
         self._secret = self._load_secret()
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute(
                 """CREATE TABLE IF NOT EXISTS objects (
                     object_key TEXT PRIMARY KEY,
