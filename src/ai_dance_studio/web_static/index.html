@@ -6,7 +6,23 @@
 <p id="message" role="status" aria-live="polite">正在连接本地服务…</p>
 <div class="layout"><section class="panel"><h2>01 模板库</h2><label>选择模板版本<select id="template"></select></label><p id="template-info" class="hint">暂无模板</p>
 <details><summary>新建基础模板</summary><form id="create"><label>模板 ID<input id="tid" required pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="dance-001"></label><label>名称<input id="tname" required maxlength="120" placeholder="我的舞蹈"></label><div class="pair"><label>版本<input id="version" type="number" min="1" max="2147483647" value="1" required></label><label>构图<select id="composition"><option value="single">单人</option><option value="trio_clone">三人复制</option></select></label></div><label>画幅<select id="fit"><option value="contain">完整保留</option><option value="cover">填满裁切</option></select></label><label>舞蹈视频（最长30秒）<input id="dance" type="file" accept=".mp4,.mov,.webm" required></label><button type="submit">保存新版本</button></form></details>
+<details id="edit-panel"><summary>编辑选中模板 / 素材管理</summary>
+<p class="hint">编辑另存为新草稿版本，原版本和历史任务不变。</p>
+<button id="load-edit" class="secondary" type="button">读取选中版本</button>
+<form id="edit" hidden>
+<p id="asset-info" class="hint"></p><img id="cover-preview" alt="当前封面" hidden><video id="dance-preview" controls preload="none"></video>
+<p><a id="export" download="template.zip">导出原版本 ZIP</a></p>
+<label>新名称<input id="edit-name" required maxlength="120"></label>
+<label>新版本<input id="edit-version" type="number" min="1" max="2147483647" required></label>
+<div class="pair"><label>构图<select id="edit-mode"><option value="single">单人</option><option value="trio_clone">三人复制</option></select></label><label>画幅<select id="edit-fit"><option value="contain">完整保留</option><option value="cover">填满裁切</option></select></label></div>
+<label>替换舞蹈视频（不选则保留）<input id="edit-dance" type="file" accept=".mp4,.mov,.webm"></label>
+<label>配乐<select id="music-action"><option value="keep">保留</option><option value="remove">删除</option><option value="replace">替换 / 添加</option></select></label>
+<label>配乐文件<input id="edit-music" type="file" accept=".m4a,.mp3,.wav,.mov"></label>
+<div class="pair"><label>音乐起点（毫秒）<input id="music-start" type="number" min="0" max="86400000" required></label><label>播放延迟（毫秒）<input id="music-delay" type="number" min="0" max="30000" required></label></div>
+<label>封面<select id="cover-action"><option value="keep">保留</option><option value="remove">删除</option><option value="replace">替换 / 添加</option></select></label>
+<label>封面文件<input id="edit-cover" type="file" accept=".jpg,.jpeg,.png"></label>
+<button type="submit">保存新版本</button></form></details>
 <details><summary>导入已有模板 ZIP</summary><label>模板包<input id="zip" type="file" accept=".zip"></label><button id="import">导入模板</button></details>
 </section><section class="panel"><h2>02 人物与构图</h2><label>人物照片（JPEG / PNG）<input id="photo" type="file" accept="image/jpeg,image/png"></label><div class="preview"><img id="preview" hidden alt="人物合成构图"><span id="placeholder">构图预览<br><small>720 × 1280</small></span></div><div class="actions"><button id="compose" class="secondary">预览构图</button><button id="enqueue">创建模拟任务</button></div></section></div>
-<section class="panel history"><div class="sectionhead"><div><h2>03 任务记录</h2><p class="hint">每次执行一步，或连续运行当前队列。停止连续执行不会取消任务。</p></div><div class="actions"><button id="refresh" class="secondary">刷新</button><button id="tick" class="secondary">执行一步</button><button id="run">连续执行</button><button id="stop" class="secondary" disabled>停止</button></div></div><div id="jobs"></div><div id="player" hidden><h3>模拟成片预览</h3><video id="video" controls playsinline preload="metadata"></video><p><a id="download" download="mock.mp4">保存测试视频</a></p></div></section>
+<section class="panel history"><div class="sectionhead"><div><h2>03 任务记录</h2><p class="hint">每次执行一步，或连续运行当前队列。停止连续执行不会取消任务。</p></div><div class="actions"><button id="refresh" class="secondary">刷新</button><button id="tick" class="secondary">执行一步</button><button id="run">连续执行</button><button id="stop" class="secondary" disabled>停止</button></div></div><div id="jobs"></div><details id="job-detail" hidden><summary>任务详情</summary><pre id="job-detail-data"></pre></details><div id="player" hidden><h3>模拟成片预览</h3><video id="video" controls playsinline preload="metadata"></video><p><a id="download" download="mock.mp4">保存测试视频</a></p></div></section>
 </main><footer>本地运行 · SQLite 历史记录 · 不自动发布模板</footer></body></html>

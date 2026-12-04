@@ -4,14 +4,15 @@ import io
 import json
 import re
 import secrets
+import shutil
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .asset import MAX_BYTES, reference_image
-from .package import MAX_TOTAL, _load, _plain, freeze_draft, import_draft
-from .template import MAX_FILE, validate
+from .package import MAX_TOTAL, _load, _plain, export_draft, freeze_draft, import_draft
+from .template import MAX_FILE, NAMES, validate
 from .workflow import SchedulerBusy, Workflow
 
 STATIC = Path(__file__).with_name("web_static")
@@ -159,7 +160,9 @@ class Handler(BaseHTTPRequestHandler):
         return size
 
     def _upload(self, destination, limit):
-        remaining = self._length(limit)
+        self._upload_part(destination, self._length(limit))
+
+    def _upload_part(self, destination, remaining):
         if not remaining:
             raise RequestError(400, "Empty upload")
         with destination.open("xb") as output:
@@ -210,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         if target.scheme or target.netloc or target.fragment:
             raise RequestError(400, "Invalid request target")
-        query = parse_qs(target.query, keep_blank_values=True, max_num_fields=12, strict_parsing=True)
+        query = parse_qs(target.query, keep_blank_values=True, max_num_fields=24, strict_parsing=True)
 
         def param(name):
             values = query.get(name, [])
@@ -232,6 +235,38 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"token": self.server.token, "mode": "mock"})
             if route == "/api/templates":
                 return self._json(list_templates(root))
+            if route == "/api/template":
+                _, config, snapshot = template_folder(root, param("template"))
+                return self._json({"config": config, "files": snapshot["manifest"]["files"], "sha256": snapshot["sha256"]})
+            if route == "/api/template-asset":
+                folder, config, _ = template_folder(root, param("template"))
+                kind = param("kind")
+                if kind not in config["assets"]:
+                    raise RequestError(404, "Asset not found")
+                relative = config["assets"][kind]["path"]
+                path = checked_path(folder, *relative.split("/"))
+                mime = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+                        ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+                        ".jpg": "image/jpeg", ".png": "image/png"}[path.suffix]
+                return self._file(path, mime)
+            if route == "/api/export":
+                folder, _, _ = template_folder(root, param("template"))
+                with tempfile.TemporaryDirectory(prefix="dance-export-") as tmp:
+                    archive = export_draft(folder, Path(tmp) / "template.zip")
+                    return self._file(archive, "application/zip")
+            if route == "/api/job":
+                job_id = param("job")
+                if not JOB_ID.fullmatch(job_id):
+                    raise RequestError(400, "Invalid job ID")
+                with workflow.db() as db:
+                    row = db.execute("SELECT id,phase,quality_status,mock,snapshot_json,snapshot_hash,input_hash,created_at,updated_at FROM jobs WHERE id=? AND mock=1", (job_id,)).fetchone()
+                    if row is None:
+                        raise RequestError(404, "Job not found")
+                    result = dict(row)
+                    result["template"] = json.loads(result.pop("snapshot_json"))["manifest"]["config"]
+                    result["attempts"] = [dict(r) for r in db.execute("SELECT provider,model,state,error_category,cost_status FROM attempts WHERE job_id=? ORDER BY rowid", (job_id,))]
+                    result["artifacts"] = [dict(r) for r in db.execute("SELECT kind,sha256 FROM artifacts WHERE job_id=? ORDER BY kind", (job_id,))]
+                return self._json(result)
             if route == "/api/jobs":
                 return self._json({"jobs": list_jobs(workflow)})
             if route == "/api/result":
@@ -268,6 +303,66 @@ class Handler(BaseHTTPRequestHandler):
                 draft = Path(tmp)
                 (draft / "assets").mkdir()
                 self._upload(draft / config["assets"]["dance"]["path"], MAX_FILE)
+                saved = freeze_draft(config, draft, checked_path(root, "templates"))
+            return self._json({"key": saved.relative_to(root / "templates").as_posix()}, 201)
+
+        if route == "/api/revise":
+            folder, config, snapshot = template_folder(root, param("template"))
+            if param("base_hash") != snapshot["sha256"]:
+                raise RequestError(409, "Template changed; reload details")
+            version = param("version")
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", version) or int(version) <= config["version"]:
+                raise RequestError(400, "New version must exceed source version")
+            config["version"] = int(version)
+            config["name"] = param("name")
+            config["composition"]["mode"] = param("mode")
+            config["render"]["fit"] = param("fit")
+            # Editing never carries a model approval forward.
+            config.pop("approved_model", None)
+            parts = []
+            for kind in ("dance", "music", "cover"):
+                action = param(kind)
+                size = param(kind + "_size")
+                if not re.fullmatch(r"[0-9]{1,9}", size) or int(size) > MAX_FILE:
+                    raise RequestError(413, "Asset size limit")
+                size = int(size)
+                if action == "keep" and size == 0:
+                    if kind in config["assets"]:
+                        relative = config["assets"][kind]["path"]
+                        parts.append((kind, relative, 0))
+                elif action == "remove" and size == 0 and kind != "dance":
+                    config["assets"].pop(kind, None)
+                elif size > 0 and "assets/" + kind + "." + action in NAMES[kind]:
+                    relative = "assets/" + kind + "." + action
+                    config["assets"][kind] = {"kind": {"dance": "video", "music": "audio", "cover": "image"}[kind], "path": relative}
+                    parts.append((kind, relative, size))
+                else:
+                    raise RequestError(400, "Invalid asset edit")
+            if sum(size for _, _, size in parts) != self._length(MAX_TOTAL):
+                raise RequestError(400, "Asset lengths do not match body")
+            config["render"]["music"] = "music" if "music" in config["assets"] else None
+            for field in ("music_source_start_ms", "music_delay_ms"):
+                value = param(field)
+                if not re.fullmatch(r"[0-9]{1,9}", value):
+                    raise RequestError(400, "Invalid music timing")
+                config["render"][field] = int(value)
+            validate(config)
+            with tempfile.TemporaryDirectory(prefix="dance-revise-") as tmp:
+                draft = Path(tmp)
+                (draft / "assets").mkdir()
+                for kind, relative, size in parts:
+                    target = draft / relative
+                    if size:
+                        self._upload_part(target, size)
+                    else:
+                        source = checked_path(folder, *relative.split("/"))
+                        shutil.copyfile(source, target)
+                        # Verify the retained asset still matches the frozen source.
+                        import hashlib
+                        with target.open("rb") as stream:
+                            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                        if digest != snapshot["manifest"]["files"][kind]["sha256"]:
+                            raise RequestError(409, "Source asset changed")
                 saved = freeze_draft(config, draft, checked_path(root, "templates"))
             return self._json({"key": saved.relative_to(root / "templates").as_posix()}, 201)
 

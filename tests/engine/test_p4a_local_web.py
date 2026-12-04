@@ -141,3 +141,46 @@ def test_web_rejects_paid_bound_root(tmp_path):
         db.execute("UPDATE runtime_binding SET identity=? WHERE id=1", ('{"mock":false}',))
     with pytest.raises(ValueError, match="bound"):
         LocalServer(root, port=0)
+
+def test_revise_export_and_job_detail(server, video):
+    import subprocess
+    import zipfile
+    import tempfile
+    from pathlib import Path
+    assert create_template(server, video)[0] == 201
+    key = "demo/v1"
+    detail = decode(call(server, "/api/template?template=demo%2Fv1"))
+    cover = photo_bytes()
+    with tempfile.TemporaryDirectory() as tmp:
+        music = Path(tmp) / "music.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(music)], check=True, timeout=30)
+        audio = music.read_bytes()
+    params = {"template":key,"base_hash":detail["sha256"],"version":"2","name":"新版本","mode":"single","fit":"cover",
+              "dance":"keep","dance_size":"0","music":"wav","music_size":str(len(audio)),
+              "cover":"png","cover_size":str(len(cover)),"music_source_start_ms":"0","music_delay_ms":"100"}
+    route = "/api/revise?" + urlencode(params)
+    assert call(server, route, audio + cover[:-1])[0] == 400
+    assert call(server, route, audio + cover)[0] == 201
+    revised = decode(call(server, "/api/template?template=demo%2Fv2"))
+    assert revised["config"]["render"]["music"] == "music"
+    assert revised["config"]["render"]["music_delay_ms"] == 100
+    assert revised["files"]["dance"] == detail["files"]["dance"]
+    assert decode(call(server, "/api/template?template=demo%2Fv1")) == detail
+    assert call(server, "/api/template-asset?template=demo%2Fv2&kind=cover")[1] == cover
+    assert call(server, "/api/template-asset?template=demo%2Fv2&kind=../secret")[0] == 404
+    status, body, _ = call(server, "/api/export?template=demo%2Fv2")
+    assert status == 200
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        assert set(archive.namelist()) == {"template.json","manifest.json","assets/dance.mp4","assets/music.wav","assets/cover.png"}
+    job = decode(call(server, "/api/enqueue?template=demo%2Fv1", photo_bytes()))["job_id"]
+    record = decode(call(server, "/api/job?job=" + job))
+    assert record["template"]["version"] == 1
+    assert "result_uri" not in record and "template_path" not in record
+    assert server.workflow.provider.count() == 0
+    params.update(template="demo/v2",base_hash=revised["sha256"],version="3",music="remove",music_size="0",cover="remove",cover_size="0",music_delay_ms="0")
+    assert call(server, "/api/revise?" + urlencode(params), b"")[0] == 201
+    newest = decode(call(server, "/api/template?template=demo%2Fv3"))
+    assert set(newest["files"]) == {"dance"}
+    assert newest["config"]["render"]["music"] is None
+    params["base_hash"] = "wrong"
+    assert call(server, "/api/revise?" + urlencode(params), b"")[0] == 409
