@@ -30,6 +30,7 @@ class FakeProvider:
 
     name = "fake"
     model = "offline-motion-fixture"
+    is_mock = True
     account_scope = "local"
     capabilities = ProviderCapabilities(
         provider=name,
