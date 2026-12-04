@@ -1,6 +1,6 @@
 # P3：Provider 适配器与 DreamActor 接入设计
 日期：2026-12-04
-状态：已于 2026-12-04 获批准，按 P3A→P3F 分批实施；P3A、P3B、P3C 已实现；P3C 六平台 CI 正在收尾（Ubuntu/Windows 四个矩阵任务已通过，macOS 两个任务排队中）。真实 API 与真实 TOS 仍未启用。
+状态：已于 2026-12-04 获批准，按 P3A→P3F 分批实施；P3A、P3B、P3C、P3D 已实现。P3C 六平台 CI 全绿；P3D 六平台 CI 全绿（Ubuntu/macOS 各 175 passed；Windows 各 173 passed、2 skipped）。真实 API 与真实 TOS 仍未启用。
 
 ## 1. 本阶段目标
 
@@ -169,8 +169,8 @@ B. trio_clone 合成图 + 三人舞蹈参考视频（素材需有合法授权）
 P3A：先实现 Provider 类型、FakeProvider 契约测试和状态映射；不联网。
 P3B：SQLite schema migration、Workflow 去除 FakeProvider 硬编码；仍只用 FakeProvider。
 P3C：TOS Asset 上传、预签名 URL、临时对象生命周期和安全下载集成；用 FakeTOS/合成 HTTP 响应测试。已实现：AssetStore Protocol、按 SHA-256 缓存舞蹈视频、按任务隔离人物合成图、终态清理与 orphan reconcile、HTTPS allowlist 下载和过期结果 URL 同任务刷新。未接真实 TOS。
-P3D：BytePlus DreamActor 适配器、官方 SDK、凭据加载、请求/响应映射；CI 使用合成响应，不发送真实 API。
-P3E：增加显式 paid mode 和每次任务预算确认；默认关闭。通过账户/地区/URL 规格检查后再进行用户批准的最小真实测试。
+P3D：已实现 BytePlus DreamActor 适配器、官方 Vision AI SDK（byteplus-sdk 1.0.63）、专用环境变量凭据加载、请求/响应映射、状态与错误码分类；CI 使用合成响应，不发送真实 API。图片竖屏分辨率的精确解释、返回视频 URL 的实际协议/域名仍待账户验证。
+P3E：实现真实 TOS AssetStore（私有 Bucket、PUT/HEAD/DELETE/LIST、短期 GET 预签名 URL）和显式 paid mode/每任务预算审批；默认关闭。成本审批是本地估算门槛，不冒充供应商硬性费用上限。通过账户/地区/URL 规格检查后再进行用户批准的最小真实测试。
 P3F：单人与 trio_clone 质量对照，完成报告后再决定是否接 Replicate 作为第二渠道。
 
 每个批次先复核文档与代码，再实现、测试、独立检查；本阶段不合并 main。
@@ -187,4 +187,4 @@ P3 离线验收完成的条件：
 
 真实模型验收完成的条件另计：单人质量通过、trio_clone 多人同步质量通过、费用与输出规格有真实证据。不能用离线 CI 通过代替模型质量通过。
 
-本方案已获用户批准。P3A、P3B、P3C 已实现；P3C 的 Ubuntu/Windows CI 已通过，macOS 两个任务当时仍在排队。没有调用付费 API、没有连接真实 TOS、没有上传用户素材、没有合并 main。下一批 P3D 才实现 BytePlus DreamActor 适配器，仍只使用合成响应，不发真实 API 请求。
+本方案已获用户批准。P3A、P3B、P3C、P3D 已实现并通过六平台 CI。没有调用付费 API、没有连接真实 TOS、没有上传用户素材、没有合并 main。下一批 P3E 实现真实 TOS 适配和默认关闭的付费闸门；P3F 的真实模型质量验收必须等用户申请并配置 API 权限后进行。

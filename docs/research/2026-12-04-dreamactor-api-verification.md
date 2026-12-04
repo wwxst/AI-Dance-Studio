@@ -34,7 +34,7 @@ Replicate 的 bytedance/dreamactor-m2.0 是同名同系列模型的另一托管�
 - X-Date、Authorization、Region、Service 等请求头
 - Region=ap-singapore-1，Service=cv
 - 官方 Vision AI IAM 文档说明可为 IAM 用户分配 Vision AI 权限；建议使用独立 IAM 子账号，不使用主账号 AK/SK。官方系统策略为 CVFullAccess；是否可进一步按单个 Action 收窄权限，应以账户控制台实际策略能力为准。
-- 官方 Python SDK byteplus-sdk 提供 VisualService.cv_sync2async_submit_task、cv_sync2async_get_result、cv_cancel_task。SDK 从环境变量 BYTEPLUS_ACCESSKEY / BYTEPLUS_SECRETKEY 或用户配置读取 AK/SK。正式集成前需在项目 Python 3.12/3.13 CI 中验证依赖和调用行为。
+- 官方 Vision AI SDK byteplus-sdk 提供 VisualService.cv_sync2async_submit_task、cv_sync2async_get_result、cv_cancel_task。当前仓库已核对 SDK 源码版本 v1.0.63，并在 Python 3.12/3.13 六平台 CI 安装与导入验证。项目适配器只读取 BYTEPLUS_VISION_ACCESS_KEY / BYTEPLUS_VISION_SECRET_KEY，再显式调用 set_ak/set_sk；不把密钥写入配置文件、模板或数据库。
 
 ## 3. 输入、输出及模型能力
 
@@ -89,7 +89,7 @@ data.status：
 - SDK 使用 HMAC-SHA256 签名。
 - 当前实现通过 requests.Session 发起请求；这几条 VisualService 路径没有自动重试循环。正式集成仍需封装异常、超时与业务 code，禁止在外层对未知提交结果自动重发。
 - SDK 的 VisualService 使用单例式实例；应用内应只初始化一个配置好的客户端，不在多个任务中反复重建和改写 AK/SK。
-- SDK 依赖需在本项目 Python 3.12/3.13 的 CI 中实际安装验证。若依赖维护性或兼容性不满足要求，再评估自行实现签名；不在未验证前重复造签名器。
+- 已选官方 Vision AI 文档仍直接指向的旧版 VisualService SDK（byteplus-sdk 1.0.63），没有把 ModelArk 的 arkruntime 或通用 byteplus-python-sdk-v2 误当成 Vision AI SDK。CI 已在六平台安装和导入验证。SDK VisualService 为单例式实例，适配器限制一个进程只使用一组 Vision AK/SK，并设置连接/读取超时。
 
 ## 6. 素材 URL 与对象存储
 
@@ -138,4 +138,18 @@ API 文档：https://replicate.com/docs/topics/predictions/create-a-prediction
 
 尚未验证：用户账户是否开通 Vision AI、AK/SK 权限、真实账户计费与账单舍入、竖版 720×1280 输入是否直接接受、实际 CDN URL 主机与协议、CVCancelTask 对 DreamActor 任务的具体可取消状态、输出时长与 cut_first_second 开关的实际关系、真实单人/多人质量。
 
-本次没有真实 API 请求、没有付费生成、没有上传用户素材，也没有修改产品代码。
+## 9. P3D 离线实现核验
+
+已新增 `src/ai_dance_studio/byteplus_dreamactor.py`：
+- 固定模型 req_key、API version、Service 和 Region；只发送官方文档字段 req_key、image_urls、video_url、cut_result_first_second_switch。
+- 校验模型/版本/区域、图片 MIME/大小/尺寸边界、视频 MIME/时长/尺寸和公网 HTTPS 输入 URL；不允许 fake-tos.local、localhost、私网 IP 或 HTTP 输入 URL。
+- Submit 只在 code=10000 且存在 task_id 时返回 Accepted；结构化明确错误映射 Rejected；传输异常或成功响应缺 task_id 映射 Unknown，绝不自动重发。
+- Poll 先验证外层 code；非 10000 时忽略 data。状态映射覆盖 in_queue/generating/done/canceled/expired/not_found/未知值；done 时解析 resp_data JSON，缺失/损坏 video_url 映射 Failed。
+- 结果 URL 按文档 1 小时计算 expires_at；取消能力保留 Unsupported，因为 DreamActor 专属取消与计费停止语义仍未验证。
+- 官方 SDK 依赖锁定 byteplus-sdk==1.0.63；测试注入 stub VisualService，CI 只发合成响应，不触网。
+
+六平台 CI（Run #47317787202，commit 5ce64c9）：Ubuntu Python 3.12/3.13 各 175 passed；macOS Python 3.12/3.13 各 175 passed；Windows Python 3.12/3.13 各 173 passed、2 skipped（POSIX 权限与 symlink 专测在 Windows 跳过）。
+
+仍待真实账户核验：当前工作流的下载器只接受 HTTPS，而官方 DreamActor 查询示例中的 `resp_data.video_url` 示例写为 `http://xxxxx`。适配器会忠实解析 HTTP/HTTPS URL，但 Workflow 对 HTTP 结果 fail-closed，不会明文下载。申请 API 后必须先核实真实返回 URL 的协议；若真实服务只返回 HTTP，需要向 BytePlus 确认 HTTPS 方式或设计安全的可信转存方案，不直接放宽下载器。
+
+本次没有真实 API 请求、没有付费生成、没有上传用户素材。
