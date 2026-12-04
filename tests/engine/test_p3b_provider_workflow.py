@@ -232,6 +232,20 @@ def test_ready_result_uri_is_stored_but_redacted_from_public_job_state(workflow_
     assert secret not in str(public)
 
 
+def test_result_uri_is_cleared_after_local_download_commit(workflow_fixture):
+    root, _, _ = workflow_fixture
+    provider = FakeProvider(root / "clear-url-remote.db")
+    workflow, job = enqueue(workflow_fixture, provider)
+    workflow.tick()
+    workflow.tick()
+    assert workflow._get(job)["attempt"]["result_uri"] == f"fake://result/{workflow._get(job)['attempt']['remote_id']}"
+    workflow.tick()
+    attempt = workflow._get(job)["attempt"]
+    assert workflow.get(job)["phase"] == "rendering"
+    assert attempt["result_uri"] is None
+    assert attempt["result_expires_at"] is None
+
+
 def test_fake_provider_cancel_is_explicitly_unsupported_in_workflow_contract(workflow_fixture):
     root, _, _ = workflow_fixture
     provider = FakeProvider(root / "cancel-remote.db")

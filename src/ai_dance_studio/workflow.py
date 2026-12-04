@@ -453,6 +453,10 @@ class Workflow:
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('INSERT OR REPLACE INTO artifacts VALUES (?,?,?)', (job_id,kind,checksum))
+                if kind == 'raw':
+                    # The temporary provider URL is no longer needed once the local
+                    # artifact has been fully written and its checksum committed.
+                    db.execute('UPDATE attempts SET result_uri=NULL,result_expires_at=NULL WHERE id=?', (job['attempt']['id'],))
                 cancelled = db.execute('SELECT cancel_requested FROM jobs WHERE id=?', (job_id,)).fetchone()[0]
                 self._phase(db, job_id, 'render_paused' if cancelled else next_phase)
         except Exception as exc:
