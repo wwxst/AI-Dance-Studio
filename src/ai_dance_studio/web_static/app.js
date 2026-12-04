@@ -1,6 +1,6 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let token="",templates=[],running=false,busy=false,previewURL=null,editBase=null;
+let token="",templates=[],running=false,stopRequested=false,busy=false,previewURL=null,editBase=null;
 const phases={queued:"排队",preparing:"准备素材",submitting:"提交中",polling:"查询结果",downloading:"下载",rendering:"渲染",succeeded:"已完成",failed:"失败",cancelled:"已取消",render_paused:"渲染暂停",submission_unknown:"提交结果不明",result_unavailable:"远端结果不可用"};
 function message(text){$("message").textContent=text;}
 function query(path,params){return path+"?"+new URLSearchParams(params);}
@@ -54,8 +54,8 @@ $("create").onsubmit=e=>{e.preventDefault();action(async()=>{const f=$("dance").
 $("import").onclick=()=>action(async()=>{const f=$("zip").files[0];if(!f)throw Error("请选择模板 ZIP");message("正在检查模板包…");const data=await request("/api/import",f);await refreshTemplates(data.key);message("模板导入完成。");});
 $("refresh").onclick=()=>action(async()=>{await refreshTemplates();await refreshJobs();message("已刷新。");});
 $("tick").onclick=()=>action(async()=>{const data=await request("/api/tick","");await refreshJobs();message(data.job_id?"已执行一个调度步骤。":"当前没有可执行步骤。");});
-$("run").onclick=async()=>{if(running||busy)return;running=true;controls();try{message("正在连续执行模拟队列…");while(running){const data=await request("/api/tick","");await refreshJobs();if(!data.job_id){message("当前无可执行步骤，队列已停止。");break;}}}catch(e){message(e.message);}finally{running=false;controls();}};
-$("stop").onclick=()=>{running=false;message("已请求停止连续执行，正在执行的步骤不会被中断。");};
+$("run").onclick=async()=>{if(running||busy)return;running=true;stopRequested=false;controls();try{message("正在连续执行模拟队列…");while(!stopRequested){const data=await request("/api/tick","");await refreshJobs();if(!data.job_id){message("当前无可执行步骤，队列已停止。");break;}}}catch(e){message(e.message);}finally{running=false;controls();}};
+$("stop").onclick=()=>{stopRequested=true;$("stop").disabled=true;message("已请求停止连续执行，正在执行的步骤不会被中断。");};
 (async()=>{busy=true;controls();try{const session=await request("/api/session");token=session.token;await refreshTemplates();await refreshJobs();message("本地模拟服务已连接。");}catch(e){message(e.message);}finally{busy=false;controls();}})();
 
 function clearEdit(){editBase=null;$("edit").hidden=true;$("dance-preview").removeAttribute("src");$("dance-preview").load();$("cover-preview").removeAttribute("src");$("cover-preview").hidden=true;}
@@ -63,7 +63,7 @@ $("load-edit").onclick=()=>action(async()=>{
   if(!selected())throw Error("请先选择模板");
   const key=$("template").value;const data=await request(query("/api/template",{template:key}));
   if(key!==$("template").value)return;
-  const c=data.config;editBase={key,hash:data.sha256,hasMusic:!!c.assets.music};
+  const c=data.config;editBase={key,hash:data.sha256,hasMusic:c.render.music==="music"};
   $("edit").reset();$("edit-name").value=c.name;
   $("edit-version").value=Math.max(...templates.filter(t=>t.key.split("/")[0]===c.template_id).map(t=>t.version))+1;
   $("edit-mode").value=c.composition.mode;$("edit-fit").value=c.render.fit;

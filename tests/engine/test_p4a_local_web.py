@@ -184,3 +184,21 @@ def test_revise_export_and_job_detail(server, video):
     assert newest["config"]["render"]["music"] is None
     params["base_hash"] = "wrong"
     assert call(server, "/api/revise?" + urlencode(params), b"")[0] == 409
+
+def test_revise_retains_inactive_music(server, config, draft):
+    import subprocess
+    from ai_dance_studio.package import freeze_draft
+    path = draft / "assets/music.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(path)], check=True, timeout=30)
+    config["assets"]["music"] = {"kind":"audio","path":"assets/music.wav"}
+    config["render"]["music"] = None
+    freeze_draft(config, draft, server.workflow.root / "templates")
+    key = config["template_id"] + "/v" + str(config["version"])
+    detail = decode(call(server, "/api/template?" + urlencode({"template":key})))
+    params = {"template":key,"base_hash":detail["sha256"],"version":str(config["version"]+1),"name":"新版本","mode":"single","fit":"contain",
+              "dance":"keep","dance_size":"0","music":"keep","music_size":"0","cover":"keep","cover_size":"0","music_source_start_ms":"0","music_delay_ms":"0"}
+    response = call(server, "/api/revise?" + urlencode(params), b"")
+    assert response[0] == 201, response
+    new = decode(call(server, "/api/template?" + urlencode({"template":decode(response)["key"]})))
+    assert new["config"]["render"]["music"] is None
+    assert new["files"]["music"] == detail["files"]["music"]

@@ -1,5 +1,6 @@
 """Local-only browser UI. P4A deliberately cannot enable paid providers."""
 import argparse
+import hashlib
 import io
 import json
 import re
@@ -340,7 +341,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestError(400, "Invalid asset edit")
             if sum(size for _, _, size in parts) != self._length(MAX_TOTAL):
                 raise RequestError(400, "Asset lengths do not match body")
-            config["render"]["music"] = "music" if "music" in config["assets"] else None
+            if param("music") == "remove":
+                config["render"]["music"] = None
+            elif param("music") != "keep":
+                config["render"]["music"] = "music"
             for field in ("music_source_start_ms", "music_delay_ms"):
                 value = param(field)
                 if not re.fullmatch(r"[0-9]{1,9}", value):
@@ -358,7 +362,6 @@ class Handler(BaseHTTPRequestHandler):
                         source = checked_path(folder, *relative.split("/"))
                         shutil.copyfile(source, target)
                         # Verify the retained asset still matches the frozen source.
-                        import hashlib
                         with target.open("rb") as stream:
                             digest = hashlib.file_digest(stream, "sha256").hexdigest()
                         if digest != snapshot["manifest"]["files"][kind]["sha256"]:
