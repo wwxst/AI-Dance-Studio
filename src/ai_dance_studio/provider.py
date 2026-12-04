@@ -286,6 +286,8 @@ class Provider(Protocol):
 
     name: str
     model: str
+    account_scope: str
+    is_mock: bool
     capabilities: ProviderCapabilities
 
     def validate(self, request: GenerationRequest) -> None: ...
