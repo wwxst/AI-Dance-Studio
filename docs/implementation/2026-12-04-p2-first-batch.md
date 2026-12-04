@@ -23,11 +23,11 @@
 - GitHub Actions workflow文件已在功能分支，但截至本次检查，GitHub没有返回该分支对应的push workflow run；因此六平台CI尚未验证。未创建PR、未合并main。需确认仓库Actions设置或在PR/默认分支流程中触发后再关闭跨平台验收。
 
 
-## P2 第二批实施计划（本批开发中，集成测试待执行）
-- 新增本地文件/SQLite核对：只清理超过保留期的`.part`、`pending.mp4`、`.render-*`临时物，以及数据库无记录的孤儿任务目录；不自动删除任何已登记输入、原始视频或成品。
-- 对数据库中已登记的raw/output文件做SHA-256核对，报告缺失/篡改，不擅自重新生成或改写任务状态。`Workflow.enqueue`与存储核对共用调度器排他锁，避免清理正在写入的任务目录。
-- 增加进程硬退出实验：enqueue复制完成但DB提交前、raw文件原子改名但artifact行提交前、任务/产物事务提交后。目标是证明孤儿目录可回收、未入库原始文件可由原模拟任务重新生成、已提交结果可恢复，且远端模拟请求不增加。
-- CLI增加`storage-reconcile ROOT --grace-seconds N`。只做本地文件核对，不发起网络或模型请求。
+## P2 第二批实施与验收（2026-12-04）
+- 已实现本地文件/SQLite核对：只清理超过保留期的`.part`、`pending.mp4`、`.render-*`临时物，以及数据库无记录的孤儿任务目录；不自动删除任何已登记输入、原始视频或成品。
+- 已对数据库中登记的raw/output文件做SHA-256核对，报告缺失/篡改，不擅自重新生成或改写任务状态。`Workflow.enqueue`与存储核对共用调度器排他锁，避免清理正在写入的任务目录。
+- 已增加进程硬退出实验：enqueue复制完成但DB提交前、raw文件原子改名但artifact行提交前、output文件原子改名但artifact行提交前、产物事务提交后。已证明孤儿目录可回收、未入库raw/output可由原模拟任务重新生成、已提交结果可恢复，且FakeProvider提交次数不增加。另有ENOSPC部分写入模拟，验证未入库目录清理。
+- CLI已增加`storage-reconcile ROOT --grace-seconds N`。只做本地文件核对，不发起网络或模型请求。
 
 
 ## macOS FFmpeg 兼容性修复（2026-12-04）
@@ -51,3 +51,25 @@
 - 增加磁盘写满模拟：输入只写入部分字节后抛出ENOSPC，确认没有创建SQLite任务/远端请求，孤儿目录可由存储核对清除。
 - 增加成品文件原子改名后、SQLite artifact记录提交前的硬进程退出；重启后只重跑本地渲染，最终成功且FakeProvider提交次数仍为1。
 - 以上新增测试需随最新分支提交重新执行六平台CI后才算验收。
+
+## P2 离线工程验收结论（2026-12-04）
+
+本节是本地离线工程验收，不代表真实模型生成质量验收。
+
+- 最新完整测试提交：`d063fa60cb3b7f50a41f3a8b790ae41ed59e8c81`。
+- GitHub Actions Run #10：6/6 job 全部成功，六个平台均为81 passed、0 failed：
+  - Ubuntu / Python 3.12：81 passed in 25.75s
+  - Ubuntu / Python 3.13：81 passed in 29.33s
+  - macOS / Python 3.12：81 passed in 28.70s
+  - macOS / Python 3.13：81 passed in 29.50s
+  - Windows / Python 3.12：81 passed in 58.97s
+  - Windows / Python 3.13：81 passed in 46.93s
+- CI 检查矩阵为 Ubuntu/Windows/macOS × Python 3.12/3.13；单job 30分钟上限；日志记录FFmpeg/FFprobe版本及最慢20项测试。测试不配置真实模型密钥，不发送付费请求。
+- 覆盖范围：模板包及路径校验、Pillow单人/三人参考图构图、FakeProvider异步任务状态与恢复、FFmpeg VFR/旋转/SAR/奇数尺寸归一化、contain/cover、音乐源裁切和延迟、短音频静音尾部、源音轨不隐式保留、HLS外部HTTP协议阻断、下载边界、磁盘写入失败、raw/output改名后DB提交前崩溃、进程退出后的任务恢复及成品哈希核对。
+- 音乐时间线的本地独立实验使用FFmpeg 7.1.5：视频3.166667秒，音乐源偏移250ms，成片延迟300ms；输出音频3.166000秒，解码后起点300.1ms，尾部静音。跨平台结果以Run #10为准。
+
+**P2结论：本地CPU渲染、FakeProvider端到端工作流、媒体下载边界和SQLite/文件恢复的离线工程门槛已通过。** 该结论不等于项目最终完成，也不等于三人舞蹈模型质量通过。
+
+明确未完成且不应伪称已完成：真实DreamActor/Replicate模型调用、真实供应商CDN下载接入、TOS对象上传及签名URL生命周期、真实费用核对、真实模型视频的质量/时长/首秒偏移验证、真实人物素材预览。当前仍无GPU、无付费API调用、无用户素材上传。`download_to_file`是受限下载基础能力，尚未接入真实provider。
+
+下一阶段进入P3真实模型接入准备：先冻结一个provider适配器契约、账号/地区/接口能力及预算门槛；在用户明确提供可用凭据并批准费用前，只做离线FakeProvider和接口验证，不触发真实生成。三人模板仍是最终产品验收的必测项，不能用本地三人拼图测试替代真实多人动作质量。
