@@ -1,6 +1,4 @@
 import json
-from datetime import datetime, timedelta, timezone
-
 import pytest
 
 from ai_dance_studio.byteplus_dreamactor import (
@@ -13,6 +11,7 @@ from ai_dance_studio.byteplus_dreamactor import (
     ProviderConfigurationError,
 )
 from ai_dance_studio.provider import (
+    AssetReference,
     CancelUnsupported,
     GenerationRequest,
     PollCancelled,
@@ -76,6 +75,9 @@ def make_request(**overrides):
         "options": {},
     }
     values.update(overrides)
+    for name in ("image", "dance"):
+        if isinstance(values[name], dict):
+            values[name] = AssetReference(**values[name])
     return GenerationRequest(**values)
 
 
@@ -150,7 +152,6 @@ def test_submit_transport_exception_is_unknown_and_not_retried():
     instance = provider(client)
     first = instance.submit(make_request())
     assert isinstance(first, SubmissionUnknown)
-    assert instance.submit_calls if hasattr(instance, "submit_calls") else True
     assert len(client.submit_calls) == 1
 
 
