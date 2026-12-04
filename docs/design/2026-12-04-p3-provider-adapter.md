@@ -1,6 +1,6 @@
 # P3：Provider 适配器与 DreamActor 接入设计
 日期：2026-12-04
-状态：已于 2026-12-04 获批准，按 P3A→P3F 分批实施；P3A、P3B 已实现并通过六平台 CI（111 项测试；Windows 跳过 1 项 POSIX 权限专测）。真实 API 仍未启用。
+状态：已于 2026-12-04 获批准，按 P3A→P3F 分批实施；P3A、P3B、P3C 已实现；P3C 六平台 CI 正在收尾（Ubuntu/Windows 四个矩阵任务已通过，macOS 两个任务排队中）。真实 API 与真实 TOS 仍未启用。
 
 ## 1. 本阶段目标
 
@@ -118,7 +118,7 @@ BytePlus 要求 video_url 可从公网读取；图片可以 image_urls 或 base6
 - URL 有效约 1 小时，必须在 Ready 后尽快下载；
 - 下载失败只重试下载，不重新付费生成。
 
-TOS 的确切区域、端点、SDK、签名 URL 的供应商可读性和实际 CDN host，均需账户验证后确定。
+TOS 的确切区域、端点、SDK、签名 URL 的供应商可读性和实际 CDN host，均需账户验证后确定。P3C 的 FakeTOS 使用本地文件、SQLite 元数据和 HMAC 签名模拟对象存储，不代表真实 TOS 签名或公网可读性；本地测试默认 URL TTL 为 3600 秒，不作为生产配置结论。
 
 ## 7. 多人模板验证
 
@@ -168,7 +168,7 @@ B. trio_clone 合成图 + 三人舞蹈参考视频（素材需有合法授权）
 
 P3A：先实现 Provider 类型、FakeProvider 契约测试和状态映射；不联网。
 P3B：SQLite schema migration、Workflow 去除 FakeProvider 硬编码；仍只用 FakeProvider。
-P3C：TOS Asset 上传、预签名 URL、临时对象生命周期和安全下载集成；用 fake TOS/本地服务测试。
+P3C：TOS Asset 上传、预签名 URL、临时对象生命周期和安全下载集成；用 FakeTOS/合成 HTTP 响应测试。已实现：AssetStore Protocol、按 SHA-256 缓存舞蹈视频、按任务隔离人物合成图、终态清理与 orphan reconcile、HTTPS allowlist 下载和过期结果 URL 同任务刷新。未接真实 TOS。
 P3D：BytePlus DreamActor 适配器、官方 SDK、凭据加载、请求/响应映射；CI 使用合成响应，不发送真实 API。
 P3E：增加显式 paid mode 和每次任务预算确认；默认关闭。通过账户/地区/URL 规格检查后再进行用户批准的最小真实测试。
 P3F：单人与 trio_clone 质量对照，完成报告后再决定是否接 Replicate 作为第二渠道。
@@ -187,4 +187,4 @@ P3 离线验收完成的条件：
 
 真实模型验收完成的条件另计：单人质量通过、trio_clone 多人同步质量通过、费用与输出规格有真实证据。不能用离线 CI 通过代替模型质量通过。
 
-本方案已获用户批准。P3A、P3B 已实现并通过离线 CI；没有调用付费 API、没有上传用户素材、没有合并 main。P3C 才开始 TOS Asset 适配，仍使用 fake TOS/本地测试，不启用真实存储。
+本方案已获用户批准。P3A、P3B、P3C 已实现；P3C 的 Ubuntu/Windows CI 已通过，macOS 两个任务当时仍在排队。没有调用付费 API、没有连接真实 TOS、没有上传用户素材、没有合并 main。下一批 P3D 才实现 BytePlus DreamActor 适配器，仍只使用合成响应，不发真实 API 请求。
