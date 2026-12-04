@@ -211,6 +211,11 @@ class BytePlusDreamActorProvider:
             if not callable(getattr(VisualService, method, None)):
                 raise ProviderConfigurationError("installed BytePlus SDK lacks required Vision AI methods")
 
+    def preflight(self):
+        """Validate SDK installation and credentials without making a request."""
+        self._check_sdk()
+        return True
+
     def _get_client(self):
         if self._client is not None:
             return self._client
