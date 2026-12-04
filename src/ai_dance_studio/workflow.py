@@ -1,5 +1,6 @@
-"""P1 offline scheduler: durable submission boundary and conservative recovery."""
+"""P3B offline scheduler using the provider-neutral contract and durable state."""
 import hashlib
+import mimetypes
 import os
 import sqlite3
 import time
@@ -7,11 +8,34 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from PIL import Image
+
 from .asset import MAX_BYTES, reference_image
+from .database import initialize_database
 from .model import FakeProvider, Rejected
 from .package import _copy, _load
+from .provider import (
+    CancelPending,
+    CancelRejected,
+    CancelUnsupported,
+    Cancelled,
+    GenerationRequest,
+    AssetReference,
+    PollCancelled,
+    PollFailed,
+    PollPending,
+    PollReady,
+    PollResult,
+    PollUnavailable,
+    PollUnknown,
+    Provider,
+    RemoteTaskRef,
+    SubmissionAccepted,
+    SubmissionRejected,
+    SubmissionUnknown,
+)
 from .template import canonical
-from .render import fixture, inspect, render
+from .render import fixture, inspect, probe_video, render
 from .storage import reconcile_storage as scan_storage
 
 
@@ -53,41 +77,22 @@ class Workflow:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.provider = provider if provider is not None else FakeProvider(self.root / 'fake-remote.db')
-        if not isinstance(self.provider, FakeProvider):
-            raise ValueError('P1 permits offline FakeProvider only')
+        if not isinstance(self.provider, Provider):
+            raise TypeError('provider must implement the Provider contract')
+        if self.provider.is_mock is not True:
+            raise ValueError('P3B permits mock providers only; real submissions remain disabled until P3E')
         if type(budget_units) is not int or budget_units < 1 or not 0 <= poll_interval <= 60:
             raise ValueError('invalid simulation settings')
         self.budget_units, self.poll_interval = budget_units, poll_interval
-        with self.db() as db:
-            db.executescript('''
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY, phase TEXT NOT NULL, quality_status TEXT NOT NULL DEFAULT 'pending',
-                    mock INTEGER NOT NULL CHECK(mock=1), template_path TEXT NOT NULL,
-                    snapshot_json TEXT NOT NULL, snapshot_hash TEXT NOT NULL, input_hash TEXT NOT NULL,
-                    prepared_hash TEXT, active_attempt_id TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
-                    error TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
-                CREATE TABLE IF NOT EXISTS attempts (
-                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
-                    provider TEXT NOT NULL, model TEXT NOT NULL, account_scope TEXT NOT NULL,
-                    remote_id TEXT, state TEXT NOT NULL, next_poll_at REAL NOT NULL DEFAULT 0,
-                    reserved_units INTEGER NOT NULL CHECK(reserved_units>=0), error TEXT,
-                    UNIQUE(provider, account_scope, remote_id));
-                CREATE TABLE IF NOT EXISTS artifacts (
-                    job_id TEXT NOT NULL REFERENCES jobs(id), kind TEXT NOT NULL, sha256 TEXT NOT NULL,
-                    PRIMARY KEY(job_id,kind));
-                CREATE TABLE IF NOT EXISTS resolutions (
-                    id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
-                    outcome TEXT NOT NULL, created_at REAL NOT NULL);
-            ''')
+        initialize_database(self.root / 'engine.db')
 
     @contextmanager
     def db(self):
-        with closing(sqlite3.connect(self.root / 'engine.db', timeout=10)) as db:
+        with closing(sqlite3.connect(self.root / 'engine.db', timeout=10)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('PRAGMA synchronous=FULL')
-            with db:
-                yield db
+            yield db
 
     def enqueue(self, version, photo):
         with scheduler_lock(self.root / 'scheduler.lock'):
@@ -105,16 +110,16 @@ class Workflow:
             with self.db() as db:
                 now = time.time()
                 db.execute('''INSERT INTO jobs(id,phase,mock,template_path,snapshot_json,snapshot_hash,input_hash,created_at,updated_at)
-                              VALUES (?,?,?,?,?,?,?,?,?)''', (job_id, 'queued', 1, str(version.relative_to(self.root)),
+                              VALUES (?,?,?,?,?,?,?,?,?)''', (job_id, 'queued', int(self.provider.is_mock), str(version.relative_to(self.root)),
                               canonical(frozen).decode(), frozen['sha256'], digest(input_path), now, now))
             return job_id
-    
+
     def reconcile_storage(self, grace_seconds=3600):
         """Remove stale job temporaries/orphan directories and report artifact integrity."""
         with scheduler_lock(self.root / 'scheduler.lock'):
             return scan_storage(self.root, self.root / 'engine.db', grace_seconds)
 
-    def get(self, job_id):
+    def _get(self, job_id):
         with self.db() as db:
             row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
             if row is None:
@@ -123,6 +128,13 @@ class Workflow:
             attempt = db.execute('SELECT * FROM attempts WHERE id=?', (row['active_attempt_id'],)).fetchone()
             result['attempt'] = dict(attempt) if attempt else None
             return result
+
+    def get(self, job_id):
+        """Return job state with temporary result URLs redacted for CLI/UI safety."""
+        result = self._get(job_id)
+        if result['attempt'] and result['attempt'].get('result_uri'):
+            result['attempt']['result_uri'] = '[redacted]'
+        return result
 
     def cancel(self, job_id):
         with self.db() as db:
@@ -137,11 +149,11 @@ class Workflow:
 
     def _recover(self, db):
         # Called only under the exclusive scheduler lock; no live submission can be active.
-        db.execute("UPDATE attempts SET state='submission_unknown' WHERE state='submitting'")
+        db.execute("UPDATE attempts SET state='submission_unknown',error='submission interrupted',error_code='SUBMISSION_INTERRUPTED',error_category='submission' WHERE state='submitting'")
         db.execute("UPDATE jobs SET phase='submission_unknown',error='submission interrupted',updated_at=? WHERE phase='submitting'", (time.time(),))
 
     def tick(self):
-        """Perform one due operation. Offline-only operation; mock outputs never qualify as real previews."""
+        """Perform one due operation. P3B is mock-only and never invokes a paid provider."""
         with scheduler_lock(self.root / 'scheduler.lock'):
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
@@ -166,11 +178,58 @@ class Workflow:
                 return candidate['id']
             return None
 
+    def _request(self, job_id, config, prepared_path, dance_path):
+        if not self.provider.is_mock:
+            raise ValueError('real provider requests are disabled until P3E')
+        image_path = Path(prepared_path).resolve(strict=True)
+        dance_path = Path(dance_path).resolve(strict=True)
+        with Image.open(image_path) as image:
+            image.load()
+            width, height = image.size
+        dance = probe_video(dance_path)
+        suffix = dance_path.suffix.lower()
+        mime_type = {
+            '.mp4': 'video/mp4',
+            '.mov': 'video/quicktime',
+            '.webm': 'video/webm',
+        }.get(suffix)
+        if mime_type is None:
+            mime_type = mimetypes.guess_type(dance_path.name)[0]
+        if not mime_type:
+            raise ValueError('cannot determine dance asset MIME type')
+        image_asset = AssetReference(
+            uri=image_path.as_uri(),
+            sha256=digest(image_path),
+            mime_type='image/png',
+            size_bytes=image_path.stat().st_size,
+            width=width,
+            height=height,
+        )
+        dance_asset = AssetReference(
+            uri=dance_path.as_uri(),
+            sha256=digest(dance_path),
+            mime_type=mime_type,
+            size_bytes=dance_path.stat().st_size,
+            width=dance['width'],
+            height=dance['height'],
+            duration_ms=round(dance['duration_seconds'] * 1000),
+        )
+        return GenerationRequest(
+            correlation_id=job_id,
+            model_id=self.provider.model,
+            api_version='local-v1',
+            region=self.provider.account_scope,
+            image=image_asset,
+            dance=dance_asset,
+            options={},
+        )
+
     def _prepare_submit(self, job_id):
-        job = self.get(job_id)
+        job = self._get(job_id)
         folder = self.root / 'jobs' / job_id
         try:
-            config, frozen = _load(self.root / job['template_path'])
+            version = self.root / job['template_path']
+            config, frozen = _load(version)
             if frozen['sha256'] != job['snapshot_hash'] or canonical(frozen).decode() != job['snapshot_json']:
                 raise ValueError('template changed')
             source = folder / 'input' / 'person'
@@ -183,10 +242,15 @@ class Workflow:
             output = prepared / 'reference.png'
             os.replace(temp, output)
             prepared_hash = digest(output)
+            dance_path = version / config['assets']['dance']['path']
+            request = self._request(job_id, config, output, dance_path)
+            # Provider validation is local-only and occurs before reserving/submitting.
+            self.provider.validate(request)
         except Exception as exc:
             with self.db() as db:
                 db.execute("UPDATE jobs SET phase='failed',error=?,updated_at=? WHERE id=? AND phase='preparing'", (type(exc).__name__, time.time(), job_id))
             return
+
         attempt = uuid4().hex
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -197,49 +261,122 @@ class Workflow:
                                  (attempt, prepared_hash, time.time(), job_id)).rowcount
             if not changed:
                 return
-            db.execute('INSERT INTO attempts(id,job_id,provider,model,account_scope,state,reserved_units) VALUES (?,?,?,?,?,?,1)',
-                       (attempt, job_id, 'fake', 'offline-motion-fixture', 'local', 'submitting'))
-        # No SQLite transaction spans the external call. Never automatically resubmit.
+            db.execute('''INSERT INTO attempts(
+                id,job_id,provider,model,account_scope,state,reserved_units,provider_status
+            ) VALUES (?,?,?,?,?,?,1,'submitting')''',
+                       (attempt, job_id, self.provider.name, request.model_id, self.provider.account_scope, 'submitting'))
+
+        # No SQLite transaction spans the external call. Any ambiguous outcome is durable
+        # and blocks automatic resubmission until explicit reconciliation.
         try:
-            remote_id = self.provider.submit(job_id)
-            if not isinstance(remote_id, str) or not remote_id or len(remote_id) > 256:
-                raise ValueError('invalid remote id')
+            outcome = self.provider.submit(request)
         except Rejected:
-            with self.db() as db:
-                db.execute("UPDATE attempts SET state='rejected',reserved_units=0 WHERE id=?", (attempt,))
-                self._phase(db, job_id, 'failed', 'confirmed rejection')
-            return
+            outcome = SubmissionRejected('REJECTED', 'provider confirmed rejection', retryable=False)
         except Exception as exc:
+            outcome = SubmissionUnknown(type(exc).__name__)
+
+        if isinstance(outcome, SubmissionAccepted):
             with self.db() as db:
-                db.execute("UPDATE attempts SET state='submission_unknown',error=? WHERE id=?", (type(exc).__name__, attempt))
+                db.execute("""UPDATE attempts SET remote_id=?,provider_request_id=?,provider_status='accepted',
+                    state='accepted',next_poll_at=?,error=NULL,error_code=NULL,error_category=NULL WHERE id=?""",
+                    (outcome.remote_id, outcome.provider_request_id, time.time(), attempt))
+                self._phase(db, job_id, 'polling')
+        elif isinstance(outcome, SubmissionRejected):
+            with self.db() as db:
+                db.execute("""UPDATE attempts SET state='rejected',provider_status='rejected',reserved_units=0,
+                    error=?,error_code=?,error_category='submission' WHERE id=?""",
+                    (outcome.code, outcome.code, attempt))
+                self._phase(db, job_id, 'failed', outcome.code)
+        else:
+            # SubmissionUnknown and malformed provider responses both require manual review.
+            with self.db() as db:
+                db.execute("""UPDATE attempts SET state='submission_unknown',provider_status='unknown',
+                    error='submission outcome unknown',error_code='SUBMISSION_UNKNOWN',
+                    error_category='submission' WHERE id=?""", (attempt,))
                 self._phase(db, job_id, 'submission_unknown', 'submission outcome unknown')
-            return
-        with self.db() as db:
-            db.execute("UPDATE attempts SET remote_id=?,state='accepted',next_poll_at=? WHERE id=?", (remote_id, time.time(), attempt))
-            self._phase(db, job_id, 'polling')
 
     def _poll(self, job_id):
-        attempt = self.get(job_id)['attempt']
+        job = self._get(job_id)
+        attempt = job['attempt']
+        remote = RemoteTaskRef(
+            provider=attempt['provider'],
+            account_scope=attempt['account_scope'],
+            remote_id=attempt['remote_id'],
+        )
+
+        # A provider must explicitly advertise cancellation support before Workflow
+        # attempts remote cancellation. Unsupported/unknown means continue polling.
+        if job['cancel_requested'] and self.provider.capabilities.supports_cancel is True:
+            try:
+                cancellation = self.provider.cancel(remote)
+            except Exception as exc:
+                cancellation = None
+                with self.db() as db:
+                    db.execute("UPDATE attempts SET error=?,error_code='CANCEL_ERROR',error_category='cancel' WHERE id=?",
+                               (type(exc).__name__, attempt['id']))
+            if isinstance(cancellation, Cancelled):
+                with self.db() as db:
+                    db.execute("UPDATE attempts SET state='cancelled',provider_status='cancelled',reserved_units=0 WHERE id=?", (attempt['id'],))
+                    self._phase(db, job_id, 'cancelled')
+                return
+            if isinstance(cancellation, CancelPending):
+                with self.db() as db:
+                    db.execute("UPDATE attempts SET state='cancel_pending',provider_status=?,next_poll_at=? WHERE id=?",
+                               (cancellation.raw_status, time.time() + self.poll_interval, attempt['id']))
+                return
+            if isinstance(cancellation, CancelRejected):
+                with self.db() as db:
+                    db.execute("UPDATE attempts SET error=?,error_code=?,error_category='cancel' WHERE id=?",
+                               (cancellation.code, cancellation.code, attempt['id']))
+            # CancelUnsupported or an unknown response does not imply remote termination.
+
         try:
-            status = self.provider.poll(attempt['remote_id'])
-        except Exception:
-            status = 'unknown'
-        if not isinstance(status, str):
-            status = 'unknown'
-        phases = {'result_ready': 'downloading', 'failed': 'failed', 'cancelled': 'cancelled', 'unavailable': 'result_unavailable'}
-        with self.db() as db:
-            if status in phases:
-                # Unavailable does not prove remote termination: keep the reservation.
-                reserve = 1 if status == 'unavailable' else 0
-                db.execute('UPDATE attempts SET state=?,reserved_units=? WHERE id=?', (status, reserve, attempt['id']))
-                self._phase(db, job_id, phases[status])
-            else:
-                db.execute('UPDATE attempts SET next_poll_at=?,error=? WHERE id=?', (time.time()+self.poll_interval, None if status == 'pending' else 'poll outcome unknown', attempt['id']))
+            status = self.provider.poll(remote)
+        except Exception as exc:
+            status = PollUnknown(type(exc).__name__)
+        if not isinstance(status, (PollPending, PollReady, PollFailed, PollCancelled, PollUnavailable, PollUnknown)):
+            status = PollUnknown('invalid_provider_response')
+
+        if isinstance(status, PollReady):
+            expiry = status.expires_at.timestamp() if status.expires_at else None
+            with self.db() as db:
+                db.execute("""UPDATE attempts SET state='ready',provider_status='ready',result_uri=?,
+                    result_expires_at=?,reserved_units=0,error=NULL,error_code=NULL,error_category=NULL WHERE id=?""",
+                    (status.result_uri, expiry, attempt['id']))
+                self._phase(db, job_id, 'downloading')
+        elif isinstance(status, PollFailed):
+            with self.db() as db:
+                db.execute("""UPDATE attempts SET state='failed',provider_status='failed',reserved_units=0,
+                    error=?,error_code=?,error_category='remote_failure' WHERE id=?""",
+                    (status.code, status.code, attempt['id']))
+                self._phase(db, job_id, 'failed', status.code)
+        elif isinstance(status, PollCancelled):
+            with self.db() as db:
+                db.execute("UPDATE attempts SET state='cancelled',provider_status='cancelled',reserved_units=0 WHERE id=?", (attempt['id'],))
+                self._phase(db, job_id, 'cancelled')
+        elif isinstance(status, PollUnavailable):
+            # Unavailable does not prove remote termination: retain the reservation.
+            with self.db() as db:
+                db.execute("UPDATE attempts SET state='unavailable',provider_status='unavailable',error='remote result unavailable',error_code='RESULT_UNAVAILABLE',error_category='poll' WHERE id=?", (attempt['id'],))
+                self._phase(db, job_id, 'result_unavailable', 'remote result unavailable')
+        else:
+            raw_status = status.raw_status if isinstance(status, (PollPending, PollUnknown)) else 'unknown'
+            delay = status.retry_after_seconds if isinstance(status, PollPending) else self.poll_interval
+            delay = min(60.0, max(0.0, float(delay)))
+            with self.db() as db:
+                db.execute("""UPDATE attempts SET state='polling',provider_status=?,next_poll_at=?,
+                    error=?,error_code=?,error_category='poll' WHERE id=?""",
+                    (raw_status, time.time() + delay,
+                     'unknown provider status' if isinstance(status, PollUnknown) else None,
+                     'POLL_UNKNOWN' if isinstance(status, PollUnknown) else None,
+                     attempt['id']))
 
     def reconcile(self, job_id):
-        """Explicit reconciliation against the local fake service only."""
+        """Explicit reconciliation against a mock provider's local evidence only."""
+        if not self.provider.is_mock or not callable(getattr(self.provider, 'lookup', None)):
+            raise ValueError('this mock provider does not support explicit reconciliation')
         with scheduler_lock(self.root / 'scheduler.lock'):
-            job = self.get(job_id)
+            job = self._get(job_id)
             if job['phase'] not in ('submission_unknown', 'result_unavailable'):
                 raise ValueError('job does not require reconciliation')
             ids = self.provider.lookup(job_id)
@@ -248,11 +385,14 @@ class Workflow:
             with self.db() as db:
                 attempt = job['attempt']['id']
                 if ids:
-                    db.execute("UPDATE attempts SET remote_id=?,state='accepted',next_poll_at=0,error=NULL WHERE id=?", (ids[0], attempt))
+                    db.execute("""UPDATE attempts SET remote_id=?,state='accepted',provider_status='accepted',
+                        next_poll_at=0,error=NULL,error_code=NULL,error_category=NULL WHERE id=?""", (ids[0], attempt))
                     self._phase(db, job_id, 'polling')
                     outcome = 'matched_mock_request'
                 else:
-                    db.execute("UPDATE attempts SET state='rejected',reserved_units=0 WHERE id=?", (attempt,))
+                    db.execute("""UPDATE attempts SET state='rejected',provider_status='rejected',
+                        reserved_units=0,error='mock service confirms no submission',
+                        error_code='CONFIRMED_ABSENCE',error_category='submission' WHERE id=?""", (attempt,))
                     self._phase(db, job_id, 'failed', 'mock service confirms no submission')
                     outcome = 'confirmed_mock_absence'
                 db.execute('INSERT INTO resolutions(job_id,outcome,created_at) VALUES (?,?,?)', (job_id,outcome,time.time()))
@@ -265,14 +405,17 @@ class Workflow:
                 raise ValueError('not a retryable local phase')
 
     def _local(self, job_id, phase):
-        job = self.get(job_id)
+        job = self._get(job_id)
         folder = self.root / 'jobs' / job_id
         raw = folder / 'raw' / 'mock.mp4'
         output = folder / 'output' / 'mock.mp4'
         try:
             if phase == 'downloading':
-                if self.provider.lookup(job_id) != [job['attempt']['remote_id']]:
-                    raise ValueError('remote identity mismatch')
+                attempt = job['attempt']
+                if not job['mock'] or not self.provider.is_mock:
+                    raise ValueError('P3B local fixture path accepts mock providers only')
+                if not attempt or attempt['state'] != 'ready' or attempt['result_uri'] != f"fake://result/{attempt['remote_id']}":
+                    raise ValueError('fake provider result identity mismatch')
                 reference = folder / 'prepared' / 'reference.png'
                 if digest(reference) != job['prepared_hash']:
                     raise ValueError('reference changed')
@@ -295,7 +438,7 @@ class Workflow:
                     raise ValueError('template changed')
                 music = config['render']['music']
                 music_path = self.root / job['template_path'] / config['assets'][music]['path'] if music else None
-                output.parent.mkdir(exist_ok=True)
+                output.parent.mkdir(parents=True, exist_ok=True)
                 temp = output.with_name('pending.mp4')
                 render(raw, temp, config['render'], music_path)
                 os.replace(temp, output)
