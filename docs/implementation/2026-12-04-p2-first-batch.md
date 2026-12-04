@@ -13,3 +13,11 @@
 新增测试：VFR+显示矩阵旋转+非方形SAR+真正奇数尺寸；contain/cover；原音轨不隐式保留；音乐源偏移、延迟、短音频补静音；越界音乐参数；损坏视频；下载主机/协议/凭据/端口/重定向拒绝、长度不匹配、超限、文件不覆盖和SHA256。下载测试用内存FakeResponse，无真实互联网请求。
 ## 限制
 真实模型输出未验证；尚无供应商下载域名；没有实现并发下载、续传/Range、对象存储上传、实际网络重试、结果链接刷新、真实费用及上传删除。VFR/旋转/SAR测试由合成视频构造，需在CI中验证各平台FFmpeg build行为。无GPU、无付费API、无用户素材上传。P2尚未完成，下一批需查看6个CI结果，修复平台差异，再做文件/数据库故障注入和资产生命周期。
+
+
+## 复核补充（2026-12-04）
+- 修正音乐延迟后的静音补齐：先按视频剩余时长裁切音乐，再做adelay，最后用apad=whole_dur补足；若在adelay之后直接按时间戳atrim，FFmpeg 7.1.5出现音频流短于视频的情况。新链路通过解码后采样起点检查，延迟约300ms，输出音轨时长与视频相符。
+- 旋转测试改为真正写入MP4 Display Matrix（-display_rotation），此前仅设置rotate metadata未在该测试素材中产生可读旋转矩阵，不能算验证旋转。
+- 测试图案源改为testsrc，实际编码尺寸为361x641奇数尺寸，而不是testsrc2自动规整后的360x640。
+- 将仓库当前版本的render.py、download.py、test_p2_media.py逐文件复制到隔离测试目录，Git blob SHA分别与远端完全一致；Python 3.13.5、FFmpeg/FFprobe 7.1.5，执行`python -m pytest -q tests/engine/test_p2_media.py`，21 passed in 8.58s。该数字只覆盖P2新测试，不代表P0/P1全量测试。
+- GitHub Actions workflow文件已在功能分支，但截至本次检查，GitHub没有返回该分支对应的push workflow run；因此六平台CI尚未验证。未创建PR、未合并main。需确认仓库Actions设置或在PR/默认分支流程中触发后再关闭跨平台验收。
