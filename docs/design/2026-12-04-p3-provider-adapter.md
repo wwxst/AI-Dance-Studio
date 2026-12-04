@@ -1,6 +1,6 @@
 # P3：Provider 适配器与 DreamActor 接入设计
 日期：2026-12-04
-状态：已于 2026-12-04 获批准，按 P3A→P3F 分批实施；P3A、P3B、P3C、P3D 已实现。P3C 六平台 CI 全绿；P3D 六平台 CI 全绿（Ubuntu/macOS 各 175 passed；Windows 各 173 passed、2 skipped）。真实 API 与真实 TOS 仍未启用。
+状态：已于 2026-12-04 获批准，按 P3A→P3F 分批实施；P3A、P3B、P3C、P3D 已实现。P3C 六平台 CI 全绿；P3D 六平台 CI 全绿（Ubuntu/macOS 各 175 passed；Windows 各 173 passed、2 skipped）。P3E 的真实 TOS SDK、预算审批、CLI 与离线测试已提交，最终验收以最新 CI 为准。真实 API 与真实 TOS 仍未启用。
 
 ## 1. 本阶段目标
 
@@ -187,4 +187,4 @@ P3 离线验收完成的条件：
 
 真实模型验收完成的条件另计：单人质量通过、trio_clone 多人同步质量通过、费用与输出规格有真实证据。不能用离线 CI 通过代替模型质量通过。
 
-本方案已获用户批准。P3A、P3B、P3C、P3D 已实现并通过六平台 CI。没有调用付费 API、没有连接真实 TOS、没有上传用户素材、没有合并 main。下一批 P3E 实现真实 TOS 适配和默认关闭的付费闸门；P3F 的真实模型质量验收必须等用户申请并配置 API 权限后进行。
+本方案已获用户批准。P3A、P3B、P3C、P3D 已实现并通过六平台 CI。没有调用付费 API、没有连接真实 TOS、没有上传用户素材、没有合并 main。P3E 已实现真实 TOS 适配与默认关闭的付费闸门，详见 docs/implementation/2026-12-04-p3e-paid-mode.md；P3F 的真实模型质量验收必须等用户申请并配置 API 权限后进行。

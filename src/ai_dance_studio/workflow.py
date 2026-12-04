@@ -658,7 +658,7 @@ class Workflow:
                 ).fetchone()
                 paid_used = self._paid_budget_used_db(db)
                 if approval is None or paid_used > self.paid_budget_microusd:
-                    self._phase(db, job_id, 'failed', 'PaidBudgetExceededOrApprovalMissing')
+                    db.execute("UPDATE jobs SET phase='failed',error='PaidBudgetExceededOrApprovalMissing',updated_at=? WHERE id=? AND phase='preparing'", (time.time(), job_id))
                     blocked_before_submit = True
                     db.execute(
                         """DELETE FROM paid_approvals WHERE job_id=?
