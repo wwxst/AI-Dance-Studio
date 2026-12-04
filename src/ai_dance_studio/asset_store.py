@@ -80,7 +80,11 @@ class FakeTOS:
         self.root.mkdir(parents=True, exist_ok=True)
         self.objects_root = self.root / "objects"
         self.objects_root.mkdir(exist_ok=True)
+        if self.objects_root.is_symlink():
+            raise ValueError('FakeTOS object root must not be a symlink')
         self.database = self.root / "fake-tos.sqlite3"
+        if self.database.is_symlink():
+            raise ValueError('FakeTOS metadata database must not be a symlink')
         self.secret_path = self.root / ".signing-key"
         if os.name != "nt":
             os.chmod(self.root, 0o700)
@@ -201,7 +205,7 @@ class FakeTOS:
                         raise ValueError("object key already contains different bytes") from None
             if os.name != "nt":
                 os.chmod(destination, 0o600)
-            with self._connect() as db:
+            with closing(self._connect()) as db, db:
                 row = db.execute(
                     "SELECT sha256,size_bytes,mime_type FROM objects WHERE object_key=?",
                     (object_key,),
@@ -223,12 +227,15 @@ class FakeTOS:
                 or not MIN_URL_TTL_SECONDS <= expires_in_seconds <= MAX_URL_TTL_SECONDS):
             raise ValueError("presigned URL TTL must be between 60 seconds and 7 days")
         path = self._path(key)
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             row = db.execute(
-                "SELECT sha256 FROM objects WHERE object_key=?", (key,)
+                "SELECT sha256,size_bytes FROM objects WHERE object_key=?", (key,)
             ).fetchone()
         if row is None or not path.is_file():
             raise FileNotFoundError("asset object does not exist")
+        checksum, size = self._hash_file(path)
+        if (checksum, size) != tuple(row):
+            raise ValueError("stored asset failed integrity verification")
         expires = int(time.time()) + expires_in_seconds
         message = f"{key}\n{expires}".encode("utf-8")
         signature = hmac.new(self._secret, message, hashlib.sha256).hexdigest()
@@ -260,6 +267,15 @@ class FakeTOS:
             path = self._path(key)
             if not path.is_file():
                 raise FileNotFoundError("asset object does not exist")
+            with closing(self._connect()) as db:
+                row = db.execute(
+                    "SELECT sha256,size_bytes FROM objects WHERE object_key=?", (key,)
+                ).fetchone()
+            if row is None:
+                raise FileNotFoundError("asset object does not exist")
+            checksum, size = self._hash_file(path)
+            if (checksum, size) != tuple(row):
+                raise ValueError("stored asset failed integrity verification")
             return path.read_bytes()
         except ValueError:
             raise
@@ -270,7 +286,7 @@ class FakeTOS:
         path = self._path(object_key)
         if path.exists():
             path.unlink()
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("DELETE FROM objects WHERE object_key=?", (object_key,))
         parent = path.parent
         while parent != self.objects_root and parent.is_relative_to(self.objects_root):
