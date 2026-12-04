@@ -9,6 +9,7 @@ from decimal import Decimal
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import threading
@@ -363,7 +364,7 @@ class BytePlusDreamActorProvider:
         if status in ("expired", "not_found"):
             return PollUnavailable(status)
         if status != "done":
-            return PollUnknown(str(status)[:256] if status is not None else "missing_status")
+            return PollUnknown("unknown_provider_status" if status is not None else "missing_status")
 
         raw_result = data.get("resp_data")
         if isinstance(raw_result, str):
@@ -385,7 +386,7 @@ class BytePlusDreamActorProvider:
         if isinstance(duration, (str, int, float)) and not isinstance(duration, bool):
             try:
                 numeric_duration = float(duration)
-                if numeric_duration > 0:
+                if math.isfinite(numeric_duration) and numeric_duration > 0:
                     metadata["duration_seconds"] = numeric_duration
             except (TypeError, ValueError, OverflowError):
                 pass

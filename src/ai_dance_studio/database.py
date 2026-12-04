@@ -185,7 +185,7 @@ def _backup_database(path):
 
 
 def initialize_database(path):
-    """Create schema v3 or migrate legacy P1 / v2 databases atomically.
+    """Create schema v4 or migrate legacy P1 / v2 / v3 databases atomically.
 
     The destructive P1 jobs-table rebuild is backed up first. The P3C v2 -> v3
     migration is additive and creates only the asset-object lifecycle table.

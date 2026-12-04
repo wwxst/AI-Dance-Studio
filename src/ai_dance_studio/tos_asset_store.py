@@ -131,7 +131,7 @@ class BytePlusTOSAssetStore:
         self._client = tos.TosClientV2(
             self._access_key,
             self._secret_key,
-            self.endpoint,
+            'https://' + self.endpoint.strip(),
             self.region,
             connection_time=self.connection_timeout_seconds,
             socket_timeout=self.socket_timeout_seconds,
@@ -194,6 +194,7 @@ class BytePlusTOSAssetStore:
                     self.bucket,
                     key,
                     content_length=size,
+                    content_sha256=checksum,
                     content_type=mime_type,
                     meta={"sha256": checksum},
                     forbid_overwrite=True,
@@ -214,10 +215,7 @@ class BytePlusTOSAssetStore:
             identity_before = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
             identity_after = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
             if identity_before != identity_after or path_after.st_ino != before.st_ino:
-                try:
-                    client.delete_object(self.bucket, key)
-                except Exception:
-                    pass
+                # Do not delete an object potentially shared by another process.
                 raise ValueError("asset source changed while uploading")
             # Verify TOS metadata after the upload, including the stored hash and MIME.
             head = self._head_if_exists(key)

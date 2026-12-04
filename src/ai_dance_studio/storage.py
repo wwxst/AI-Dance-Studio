@@ -37,7 +37,8 @@ def reconcile_storage(root, database, grace_seconds=3600):
     jobs_root = root / "jobs"
     jobs_root.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(database) as db:
-        job_ids = {row[0] for row in db.execute("SELECT id FROM jobs")}
+        job_modes = dict(db.execute("SELECT id,mock FROM jobs"))
+        job_ids = set(job_modes)
         artifacts = list(db.execute("SELECT job_id,kind,sha256 FROM artifacts"))
 
     # Zero grace explicitly means immediate cleanup; using a wall-clock cutoff
@@ -90,6 +91,8 @@ def reconcile_storage(root, database, grace_seconds=3600):
         if Path(job_id).name != job_id or "/" in job_id or "\\" in job_id:
             report["missing_artifacts"].append({"job_id": job_id, "kind": kind})
             continue
+        if not job_modes.get(job_id, 1):
+            relative = relative.with_name("provider.mp4")
         path = jobs_root / job_id / relative
         if path.is_symlink() or not path.is_file():
             report["missing_artifacts"].append({"job_id": job_id, "kind": kind})

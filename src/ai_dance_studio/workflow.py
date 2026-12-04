@@ -110,7 +110,7 @@ class Workflow:
             if paid_mode:
                 raise ValueError('paid_mode is only valid with a real provider')
             if self.asset_store.is_mock is not True:
-                raise ValueError('mock providers must use FakeTOS')
+                raise ValueError('mock providers permit FakeTOS only')
             if paid_budget_microusd is not None:
                 raise ValueError('paid budget is only valid in paid_mode')
         else:
@@ -152,6 +152,7 @@ class Workflow:
             raise ValueError('invalid simulation settings')
         self.budget_units, self.poll_interval = budget_units, poll_interval
         initialize_database(self.root / 'engine.db')
+        self._bind_runtime()
 
     @contextmanager
     def db(self):
@@ -160,6 +161,27 @@ class Workflow:
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('PRAGMA synchronous=FULL')
             yield db
+
+    def _bind_runtime(self):
+        # A database and its asset records belong to one execution mode.
+        # Paid roots additionally bind the provider account and storage target.
+        identity = {'mock': self.provider.is_mock}
+        if self.paid_mode:
+            identity.update(provider=self.provider.name, model=self.provider.model,
+                            account=self.provider.account_scope, store=self.asset_store.name,
+                            endpoint=getattr(self.asset_store, 'endpoint', None),
+                            region=getattr(self.asset_store, 'region', None),
+                            bucket=getattr(self.asset_store, 'bucket', None))
+        encoded = canonical(identity).decode()
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS runtime_binding (id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL)')
+            row = db.execute('SELECT identity FROM runtime_binding WHERE id=1').fetchone()
+            if row is not None and row['identity'] != encoded:
+                raise ValueError('data root is bound to another execution mode or provider/storage account')
+            if db.execute('SELECT 1 FROM jobs WHERE mock!=? LIMIT 1', (int(self.provider.is_mock),)).fetchone():
+                raise ValueError('data root contains jobs of another execution mode')
+            db.execute('INSERT OR IGNORE INTO runtime_binding VALUES (1,?)', (encoded,))
 
     @staticmethod
     def _paid_budget_used_db(db):
@@ -325,7 +347,8 @@ class Workflow:
         return result
 
     def cancel(self, job_id):
-        with scheduler_lock(self.root / 'scheduler.lock'), self.db() as db:
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT phase,active_attempt_id FROM jobs WHERE id=?', (job_id,)).fetchone()
             if row is None:
                 raise KeyError(job_id)
@@ -448,6 +471,21 @@ class Workflow:
             'video/quicktime': '.mov',
             'video/webm': '.webm',
         }.get(mime_type, '.bin')
+        if self.paid_mode:
+            # Validate the frozen model parameters and local media before cloud uploads.
+            self.provider.validate(GenerationRequest(
+                correlation_id=job_id, model_id=config['approved_model']['model'],
+                api_version=config['approved_model']['api_version'],
+                region=config['approved_model']['region'],
+                image=AssetReference(uri='https://preflight.example.com/image.png', sha256=digest(image_path),
+                                     mime_type='image/png', size_bytes=image_path.stat().st_size,
+                                     width=width, height=height),
+                dance=AssetReference(uri='https://preflight.example.com/dance', sha256=digest(dance_path),
+                                     mime_type=mime_type, size_bytes=dance_path.stat().st_size,
+                                     width=dance['width'], height=dance['height'],
+                                     duration_ms=round(dance['duration_seconds'] * 1000)),
+                options=config['approved_model']['parameters'],
+            ))
         image_asset = self._upload_asset(
             image_path, purpose='job_input', job_id=job_id,
             mime_type='image/png', extension='.png', width=width, height=height,
@@ -536,6 +574,11 @@ class Workflow:
                 }
             removed_orphans = []
             removed_orphan_cache = []
+            if self.paid_mode:
+                # Never delete untracked objects in a real bucket automatically.
+                return {'removed_orphan_objects': [], 'removed_orphan_cache_objects': [],
+                        'cleanup_errors': errors, 'untracked_objects': [key for prefix in ('jobs/', 'cache/dance/')
+                            for key in self.asset_store.list_keys(prefix) if key not in known]}
             for prefix, removed in (
                 ('jobs/', removed_orphans),
                 ('cache/dance/', removed_orphan_cache),
@@ -580,6 +623,11 @@ class Workflow:
                     ).fetchone()
                 if approval is None:
                     raise ValueError('paid job is missing its persisted cost approval')
+            if self.paid_mode:
+                # Check the current budget before uploading any media.
+                with self.db() as db:
+                    if self._paid_budget_used_db(db) > self.paid_budget_microusd:
+                        raise ValueError('paid budget exceeded')
             request = self._request(job_id, config, output, dance_path)
             # Provider validation is local-only and occurs before reserving/submitting.
             self.provider.validate(request)
@@ -642,8 +690,7 @@ class Workflow:
                     cancelled_before_submit = True
 
         if not changed:
-            if cancelled_before_submit or blocked_before_submit:
-                self._mark_job_assets_for_cleanup(job_id)
+            self._mark_job_assets_for_cleanup(job_id)
             return
 
         # No SQLite transaction spans the external call. Any ambiguous outcome is durable
@@ -746,7 +793,7 @@ class Workflow:
                 self._phase(db, job_id, 'result_unavailable', 'remote result unavailable')
         else:
             raw_status = status.raw_status if isinstance(status, (PollPending, PollUnknown)) else 'unknown'
-            delay = status.retry_after_seconds if isinstance(status, PollPending) else self.poll_interval
+            delay = status.retry_after_seconds if isinstance(status, PollPending) and status.retry_after_seconds is not None else self.poll_interval
             delay = min(60.0, max(0.0, float(delay)))
             with self.db() as db:
                 db.execute("""UPDATE attempts SET state='polling',provider_status=?,next_poll_at=?,

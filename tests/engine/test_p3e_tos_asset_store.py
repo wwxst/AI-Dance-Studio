@@ -29,12 +29,13 @@ class FakeTOSClient:
             content_type=item["content_type"],
         )
 
-    def put_object(self, bucket, key, *, content_length, content_type, meta, forbid_overwrite, content):
+    def put_object(self, bucket, key, *, content_length, content_sha256, content_type, meta, forbid_overwrite, content):
         self.put_calls.append((bucket, key, content_length, content_type, dict(meta), forbid_overwrite))
         if key in self.objects and forbid_overwrite:
             raise FileExistsError(key)
         data = content.read()
         assert len(data) == content_length
+        assert content_sha256 == meta['sha256']
         self.objects[key] = {
             "content": data,
             "content_type": content_type,
