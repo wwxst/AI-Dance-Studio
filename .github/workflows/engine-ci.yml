@@ -45,6 +45,8 @@ jobs:
           ffmpeg -version
           ffprobe -version
       - name: Install engine and test dependencies
-        run: python -m pip install -e ".[test,byteplus]"
+        run: python -m pip install -e ".[test,byteplus,enhance]"
+      - name: Verify DanceEnhance CLI
+        run: dance-enhance --help
       - name: Run engine tests
         run: python -m pytest -q --durations=20
