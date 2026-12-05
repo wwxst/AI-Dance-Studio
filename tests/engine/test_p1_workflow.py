@@ -7,6 +7,7 @@ from PIL import Image
 from ai_dance_studio.model import FakeProvider, Rejected
 from ai_dance_studio.package import freeze_draft
 from ai_dance_studio.workflow import Workflow, SchedulerBusy, scheduler_lock
+from ai_dance_studio.provider import PollUnavailable
 from test_p0_template import config
 from test_p0_package import draft, video
 
@@ -52,9 +53,9 @@ def test_cancel_during_submit(engine):
     w, version, photo = engine
     j = w.enqueue(version, photo)
     original = w.provider.submit
-    def submit(job_id):
-        assert w.cancel(job_id)
-        return original(job_id)
+    def submit(request):
+        assert w.cancel(request.correlation_id)
+        return original(request)
     w.provider.submit = submit
     w.tick()
     assert w.get(j)['phase'] == 'polling' and w.get(j)['cancel_requested'] == 1
@@ -77,8 +78,8 @@ def test_unknown_submit_blocks_queue(engine):
     w, version, photo = engine
     j, k = w.enqueue(version, photo), w.enqueue(version, photo)
     original = w.provider.submit
-    def lost(job_id):
-        original(job_id)
+    def lost(request):
+        original(request)
         raise TimeoutError()
     w.provider.submit = lost
     w.tick()
@@ -94,7 +95,7 @@ def test_poll_unknown_keeps_remote_id(engine):
     w.tick()
     remote = w.get(j)['attempt']['remote_id']
     original = w.provider.poll
-    def lost(remote_id):
+    def lost(remote_task):
         raise TimeoutError()
     w.provider.poll = lost
     w.tick()
@@ -157,7 +158,7 @@ def test_unavailable_blocks_new_submissions(engine):
     w, version, photo = engine
     j, k = w.enqueue(version, photo), w.enqueue(version, photo)
     w.tick()
-    w.provider.poll = lambda remote: 'unavailable'
+    w.provider.poll = lambda remote: PollUnavailable('fake remote task unavailable')
     w.tick()
     assert w.get(j)['phase'] == 'result_unavailable'
     assert w.get(j)['attempt']['reserved_units'] == 1
@@ -201,7 +202,7 @@ def test_reconcile_lost_response(engine):
 def test_reconcile_confirmed_absence(engine):
     w, version, photo = engine
     j = w.enqueue(version, photo)
-    def lost(job_id):
+    def lost(request):
         raise TimeoutError()
     w.provider.submit = lost
     w.tick()

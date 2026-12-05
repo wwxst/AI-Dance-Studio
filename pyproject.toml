@@ -8,8 +8,13 @@ version = "0.1.0.dev0"
 requires-python = ">=3.12"
 dependencies = ["Pillow>=10.4,<13", "jsonschema>=4.23,<5"]
 
+[project.scripts]
+dance-enhance = "ai_dance_studio.danceenhance_cli:main"
+
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
+byteplus = ["byteplus-sdk==1.0.63", "tos>=2.8.0,<3"]
+enhance = ["opencv-python-headless>=4.10,<5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -17,3 +22,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests/engine"]
+
+[tool.setuptools.package-data]
+ai_dance_studio = ["web_static/*.html", "web_static/*.js", "web_static/*.css"]
